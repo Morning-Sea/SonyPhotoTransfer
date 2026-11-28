@@ -1,5 +1,6 @@
 package com.morningsea.sonytransfer.ptp
 
+import androidx.exifinterface.media.ExifInterface
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -24,5 +25,47 @@ class ExifHelperFormatTest {
         assertEquals(PhotoType.VIDEO, classifyFormat(0x0000, "C0001.MP4"))
         assertEquals(PhotoType.VIDEO, classifyFormat(0x0000, "clip.XAVC"))
         assertEquals(PhotoType.JPEG, classifyFormat(0x3801, "DSC0001.JPG"))
+    }
+
+    @Test
+    fun resolvesThumbnailOrientationAcrossExifAndFallbackCases() {
+        // 1. Embedded thumbnail EXIF wins directly (matches DSC02119.JPG Orientation = 8)
+        assertEquals(
+            ExifInterface.ORIENTATION_ROTATE_270,
+            ExifHelper.resolveThumbnailOrientation(
+                thumbExifOrientation = ExifInterface.ORIENTATION_ROTATE_270,
+                knownFullOrientation = null,
+                imageWidth = 6000,
+                imageHeight = 4000,
+                thumbWidth = 160,
+                thumbHeight = 120
+            )
+        )
+
+        // 2. Cached full-image EXIF applies when thumbnail lacks EXIF
+        assertEquals(
+            ExifInterface.ORIENTATION_ROTATE_90,
+            ExifHelper.resolveThumbnailOrientation(
+                thumbExifOrientation = ExifInterface.ORIENTATION_UNDEFINED,
+                knownFullOrientation = ExifInterface.ORIENTATION_ROTATE_90,
+                imageWidth = 6000,
+                imageHeight = 4000,
+                thumbWidth = 160,
+                thumbHeight = 120
+            )
+        )
+
+        // 3. Portrait ObjectInfo with landscape raw thumbnail falls back cleanly
+        assertEquals(
+            ExifInterface.ORIENTATION_ROTATE_270,
+            ExifHelper.resolveThumbnailOrientation(
+                thumbExifOrientation = ExifInterface.ORIENTATION_NORMAL,
+                knownFullOrientation = null,
+                imageWidth = 4000,
+                imageHeight = 6000,
+                thumbWidth = 160,
+                thumbHeight = 120
+            )
+        )
     }
 }

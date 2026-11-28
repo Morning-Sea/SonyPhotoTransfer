@@ -44,6 +44,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -86,6 +87,7 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.morningsea.sonytransfer.R
+import com.morningsea.sonytransfer.util.PermissionHelper
 import com.morningsea.sonytransfer.wifi.ParsedCameraQr
 import com.morningsea.sonytransfer.wifi.SonyQrParser
 import java.util.concurrent.Executors
@@ -229,6 +231,15 @@ private fun CameraQrScannerPane(
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Text(stringResource(R.string.qr_grant_permission))
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = {
+                    runCatching { context.startActivity(PermissionHelper.buildAppDetailsIntent(context)) }
+                },
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text(stringResource(R.string.perm_open_system_details))
             }
         }
         return

@@ -45,6 +45,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -162,6 +163,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val thumbSemaphore = Semaphore(2)
     private val memoryThumbCache = LruCache<String, Bitmap>(120)
     private val memoryPreviewCache = LruCache<String, PreviewState>(6)
+    private val orientationByFingerprint = ConcurrentHashMap<String, Int>()
 
     private var nearbyScanJob: Job? = null
     private var connectJob: Job? = null
@@ -262,17 +264,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 tick++
 
+                // Persist any live-discovered AP BSSIDs so future reconnects skip the system dialog
+                status.detectedBssidBySsid.forEach { (ssid, bssid) ->
+                    savedCameraStore.updateLearnedBssid(ssid, bssid)
+                }
+
+                // Clear manual-disconnect pause once the camera hotspot disappears
+                val shouldResetManualPause = state.manualDisconnectPausedAuto &&
+                    status.detectedCameraSsids.isEmpty() &&
+                    !status.isCameraGatewayActive
+
                 _uiState.update {
                     it.copy(
                         nearbyWifi = status,
+                        manualDisconnectPausedAuto = if (shouldResetManualPause) false else it.manualDisconnectPausedAuto,
                         showSystemWifiHint = status.isCurrentWifiSonyCamera &&
                             it.connectionState == ConnectionState.DISCONNECTED
                     )
                 }
 
-                // Auto-connect if enabled, not manually disconnected, and a saved camera is nearby
+                // Auto-connect if enabled, not manually disconnected, and a saved camera or camera gateway is active
+                val latestPaused = if (shouldResetManualPause) false else state.manualDisconnectPausedAuto
                 if (settings.value.autoConnectCamera &&
-                    !state.manualDisconnectPausedAuto &&
+                    !latestPaused &&
                     !autoConnectTriggeredThisVisit.get() &&
                     cameras.isNotEmpty()
                 ) {
@@ -281,6 +295,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     if (target != null) {
                         autoConnectTriggeredThisVisit.set(true)
                         connectToSavedCamera(target)
+                    } else if (status.isCameraGatewayActive) {
+                        autoConnectTriggeredThisVisit.set(true)
+                        connectCurrentWifi()
                     }
                 }
 
@@ -335,8 +352,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
+            val liveBssid = _uiState.value.nearbyWifi.detectedBssidBySsid[camera.ssid]
             val leaseResult = wifiManager.connectToSavedCamera(
                 camera = camera,
+                liveScannedBssid = liveBssid,
                 onNetworkLost = { handleUnexpectedWifiLost() }
             )
 
@@ -352,9 +371,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val lease = leaseResult.getOrThrow()
+            val observedBssid = wifiManager.currentLease?.observedBssid ?: lease.observedBssid ?: liveBssid
+            if (observedBssid != null) {
+                savedCameraStore.updateLearnedBssid(camera.ssid, observedBssid)
+            }
             // Brief settle delay so camera DHCP / TCP stack finishes initializing after association
             delay(500)
-            establishPtpAndLoadGallery(lease.network, camera)
+            establishPtpAndLoadGallery(lease.network, camera, observedBssid)
         }
     }
 
@@ -377,13 +400,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 onNetworkLost = { handleUnexpectedWifiLost() }
             )
             val matchedCamera = savedCameras.value.firstOrNull { it.ssid == lease.ssid }
-            establishPtpAndLoadGallery(lease.network, matchedCamera)
+            establishPtpAndLoadGallery(lease.network, matchedCamera, lease.observedBssid)
         }
     }
 
     private suspend fun establishPtpAndLoadGallery(
         network: android.net.Network?,
-        savedCamera: SavedCamera?
+        savedCamera: SavedCamera?,
+        observedBssid: String? = null
     ) {
         val cameraIp = cameraClient.getGatewayIp(appContext, network) ?: "192.168.122.1"
         _uiState.update {
@@ -417,8 +441,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val modelName = connectResult.getOrDefault("Sony Camera")
+        val finalBssid = wifiManager.currentLease?.observedBssid
+            ?: observedBssid
+            ?: wifiManager.getCurrentWifiBssid(network)
         if (savedCamera != null) {
-            savedCameraStore.markConnected(savedCamera.ssid, modelName)
+            savedCameraStore.markConnected(savedCamera.ssid, modelName, finalBssid)
         }
 
         _uiState.update {
@@ -660,7 +687,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         return withContext(Dispatchers.IO) {
             val diskFile = File(thumbCacheDir, "$cacheKey.jpg")
             if (diskFile.exists() && diskFile.length() > 0L) {
-                val bmp = decodeThumbBytes(diskFile.readBytes())
+                val bmp = decodeThumbForItem(diskFile.readBytes(), item)
                 if (bmp != null) {
                     memoryThumbCache.put(cacheKey, bmp)
                     return@withContext bmp
@@ -675,7 +702,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     try {
                         FileOutputStream(diskFile).use { it.write(bytes) }
                     } catch (_: Exception) {}
-                    val bmp = decodeThumbBytes(bytes)
+                    val bmp = decodeThumbForItem(bytes, item)
                     if (bmp != null) memoryThumbCache.put(cacheKey, bmp)
                     bmp
                 } else {
@@ -685,23 +712,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun decodeThumbBytes(bytes: ByteArray): Bitmap? {
-        return try {
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-            if (bmp.width > 420 || bmp.height > 420) {
-                val scale = 420f / maxOf(bmp.width, bmp.height)
-                val scaled = Bitmap.createScaledBitmap(
-                    bmp,
-                    (bmp.width * scale).toInt().coerceAtLeast(1),
-                    (bmp.height * scale).toInt().coerceAtLeast(1),
-                    true
-                )
-                if (scaled != bmp) bmp.recycle()
-                scaled
-            } else bmp
-        } catch (_: Exception) {
-            null
+    private fun decodeThumbForItem(bytes: ByteArray, item: ContentItem): Bitmap? {
+        val thumbOrient = ExifHelper.readOrientationFromBytes(bytes)
+        if (thumbOrient != androidx.exifinterface.media.ExifInterface.ORIENTATION_UNDEFINED &&
+            thumbOrient != androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+        ) {
+            orientationByFingerprint[item.fingerprint] = thumbOrient
         }
+        Log.d(
+            TAG,
+            "Thumb ${item.filename}: exifOrient=$thumbOrient img=${item.imageWidth}x${item.imageHeight} cachedOrient=${orientationByFingerprint[item.fingerprint]}"
+        )
+        return ExifHelper.decodeThumbnailBitmap(
+            bytes = bytes,
+            knownOrientation = orientationByFingerprint[item.fingerprint],
+            imageWidth = item.imageWidth,
+            imageHeight = item.imageHeight,
+            maxEdgePx = 420
+        )
     }
 
     // ── Full-Resolution Photo Preview & EXIF Extraction ──────────────────
@@ -731,6 +759,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
             val exif = ExifHelper.readExif(diskFile)
             val orientation = exif?.orientation ?: androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+            if (orientation != androidx.exifinterface.media.ExifInterface.ORIENTATION_UNDEFINED &&
+                orientation != androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+            ) {
+                orientationByFingerprint[item.fingerprint] = orientation
+                // Refresh grid thumbnail next time it composes with the verified EXIF orientation
+                memoryThumbCache.remove(cacheKey)
+            }
             val bmp = ExifHelper.decodePreviewBitmap(
                 file = diskFile,
                 photoType = item.photoType,

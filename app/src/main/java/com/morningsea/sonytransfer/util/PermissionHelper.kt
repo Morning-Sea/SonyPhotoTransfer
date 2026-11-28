@@ -5,38 +5,51 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 
 /**
- * Snapshot of all runtime permissions and OEM background keep-alive status.
+ * Multi-layer readiness state for nearby camera Wi-Fi discovery.
+ *
+ * Checking app permission alone is insufficient on Android 10–12+: Wi-Fi scan results are also
+ * gated by precise (non-approximate) location permission, the system Location Services master
+ * switch, and the system Wi-Fi radio switch.
+ */
+enum class LocationWifiReadiness {
+    READY,
+    NEED_PERMISSION,
+    NEED_PRECISE_PERMISSION,
+    NEED_LOCATION_SERVICE,
+    NEED_WIFI_ENABLED
+}
+
+/**
+ * Live snapshot of runtime permissions and OS service toggles required by the app.
  */
 data class PermissionSnapshot(
-    val wifiLocationGranted: Boolean,
-    val cameraGranted: Boolean,
+    val locationReadiness: LocationWifiReadiness,
     val storageGranted: Boolean,
     val notificationsGranted: Boolean,
     val batteryOptimizationIgnored: Boolean
 ) {
-    /** True when any permission impacting auto-connect, dedup scan, or background video transfer is missing */
+    val wifiDiscoveryReady: Boolean
+        get() = locationReadiness == LocationWifiReadiness.READY
+
+    /** True when any permission or system toggle affecting auto-discovery, dedup, or background transfer is missing */
     val hasMissingRecommended: Boolean
-        get() = !wifiLocationGranted || !storageGranted || !batteryOptimizationIgnored || !notificationsGranted
+        get() = !wifiDiscoveryReady || !storageGranted || !batteryOptimizationIgnored || !notificationsGranted
 }
 
-/**
- * Centralized permission & battery-optimization helper.
- *
- * Particularly important on Chinese OEM ROMs (ColorOS / HyperOS / OriginOS) where the
- * "Allow unrestricted background activity" switch is often hidden in system settings and
- * only surfaces when the app explicitly invokes [Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS].
- */
 object PermissionHelper {
 
     fun wifiLocationPermissions(): Array<String> = buildList {
         add(Manifest.permission.ACCESS_FINE_LOCATION)
+        add(Manifest.permission.ACCESS_COARSE_LOCATION)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }
@@ -61,13 +74,52 @@ object PermissionHelper {
             emptyArray()
         }
 
+    fun isLocationServiceEnabled(context: Context): Boolean {
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lm?.isLocationEnabled == true
+            } else {
+                @Suppress("DEPRECATION")
+                Settings.Secure.getInt(
+                    context.contentResolver,
+                    Settings.Secure.LOCATION_MODE,
+                    Settings.Secure.LOCATION_MODE_OFF
+                ) != Settings.Secure.LOCATION_MODE_OFF
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isWifiEnabled(context: Context): Boolean {
+        return try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.isWifiEnabled == true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     fun readSnapshot(context: Context): PermissionSnapshot {
+        val fineGranted = isGranted(context, Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarseGranted = isGranted(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+        val nearbyGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            isGranted(context, Manifest.permission.NEARBY_WIFI_DEVICES)
+
+        val locationReadiness = when {
+            !fineGranted && coarseGranted -> LocationWifiReadiness.NEED_PRECISE_PERMISSION
+            !fineGranted || !nearbyGranted -> LocationWifiReadiness.NEED_PERMISSION
+            !isLocationServiceEnabled(context) -> LocationWifiReadiness.NEED_LOCATION_SERVICE
+            !isWifiEnabled(context) -> LocationWifiReadiness.NEED_WIFI_ENABLED
+            else -> LocationWifiReadiness.READY
+        }
+
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val batteryOk = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
 
         return PermissionSnapshot(
-            wifiLocationGranted = wifiLocationPermissions().all { isGranted(context, it) },
-            cameraGranted = isGranted(context, Manifest.permission.CAMERA),
+            locationReadiness = locationReadiness,
             storageGranted = storagePermissions().all { isGranted(context, it) },
             notificationsGranted = notificationPermissions().all { isGranted(context, it) },
             batteryOptimizationIgnored = batteryOk
@@ -77,17 +129,23 @@ object PermissionHelper {
     private fun isGranted(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
-    /**
-     * Triggers the OS-native "Ignore battery optimizations / Allow unrestricted background activity"
-     * dialog directly — required on ColorOS and similar ROMs where manual toggles are hidden.
-     */
+    /** Triggers the system ignore-battery-optimization dialog directly */
     @SuppressLint("BatteryLife")
     fun buildBatteryOptimizationIntent(context: Context): Intent =
         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
             data = Uri.parse("package:${context.packageName}")
         }
 
-    /** Fallback to system App Info screen if the user previously selected "Don't ask again" */
+    fun buildLocationSettingsIntent(): Intent =
+        Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+
+    fun buildWifiSettingsIntent(): Intent =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_WIFI)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }
+
     fun buildAppDetailsIntent(context: Context): Intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.parse("package:${context.packageName}")

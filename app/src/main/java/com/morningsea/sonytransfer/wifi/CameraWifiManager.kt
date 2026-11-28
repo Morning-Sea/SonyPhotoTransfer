@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.MacAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -15,12 +16,16 @@ import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.morningsea.sonytransfer.storage.SavedCamera
+import com.morningsea.sonytransfer.util.LocationWifiReadiness
+import com.morningsea.sonytransfer.util.PermissionHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.Inet4Address
 import kotlin.coroutines.resume
 
 private const val TAG = "CameraWifi"
+private const val SONY_CAMERA_GATEWAY_IP = "192.168.122.1"
 
 /**
  * Active camera Wi-Fi lease.
@@ -32,19 +37,24 @@ private const val TAG = "CameraWifi"
 data class WifiLease(
     val network: Network?,
     val ssid: String?,
-    val isAppManaged: Boolean
+    val isAppManaged: Boolean,
+    val observedBssid: String? = null
 )
 
-/** Snapshot of nearby saved-camera hotspot availability */
+/** Snapshot of nearby saved-camera hotspot availability and system scan readiness */
 data class NearbyWifiStatus(
     val connectedCameraSsid: String? = null,
     val detectedCameraSsids: Set<String> = emptySet(),
-    val isCurrentWifiSonyCamera: Boolean = false
+    val detectedBssidBySsid: Map<String, String> = emptyMap(),
+    val isCurrentWifiSonyCamera: Boolean = false,
+    val isCameraGatewayActive: Boolean = false,
+    val readiness: LocationWifiReadiness = LocationWifiReadiness.READY
 )
 
 /**
- * Manages in-app Wi-Fi connection, process-level network binding, nearby camera hotspot
- * detection, and clean Wi-Fi release so the phone is never stuck on an offline camera hotspot.
+ * Manages in-app Wi-Fi connection, BSSID-backed silent reconnection (matching Android's
+ * `mUserApprovedAccessPointMap` just like Sony IEM / DJI), multi-layer scan readiness detection,
+ * gateway detection without location services, and clean Wi-Fi release on disconnect.
  */
 class CameraWifiManager(private val appContext: Context) {
 
@@ -59,21 +69,12 @@ class CameraWifiManager(private val appContext: Context) {
     @Volatile var currentLease: WifiLease? = null
         private set
 
-    // ── Current SSID & Nearby Detection ──────────────────────────────────
+    // ── Current SSID, BSSID & Gateway Inspection ─────────────────────────
 
     fun getCurrentWifiSsid(): String? {
         return try {
-            // Try modern NetworkCapabilities transportInfo on API 31+
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val cm = connectivityManager
-                val activeWifi = cm.allNetworks.firstOrNull { net ->
-                    cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-                }
-                val wifiInfo = activeWifi?.let {
-                    cm.getNetworkCapabilities(it)?.transportInfo as? WifiInfo
-                }
-                val cleaned = cleanSsid(wifiInfo?.ssid)
-                if (cleaned != null) return cleaned
+            readActiveWifiInfo()?.let { info ->
+                cleanSsid(info.ssid)?.let { return it }
             }
             @Suppress("DEPRECATION")
             cleanSsid(wifiManager.connectionInfo?.ssid)
@@ -83,27 +84,76 @@ class CameraWifiManager(private val appContext: Context) {
         }
     }
 
+    fun getCurrentWifiBssid(network: Network? = null): String? {
+        return try {
+            val fromCaps = readActiveWifiInfo(network)?.bssid
+            if (SavedCamera.isValidBssid(fromCaps)) return fromCaps?.lowercase()
+            @Suppress("DEPRECATION")
+            val fromLegacy = wifiManager.connectionInfo?.bssid
+            if (SavedCamera.isValidBssid(fromLegacy)) fromLegacy?.lowercase() else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
-     * Checks both currently connected Wi-Fi and cached/fresh Wi-Fi scan results for any
-     * saved camera SSID. Respects Android permission checks safely.
+     * Checks whether any active Wi-Fi network has Sony's camera AP gateway (`192.168.122.1`).
+     * Works even when the system Location Services toggle is OFF and SSID is redacted!
      */
+    fun isSonyCameraGatewayActive(): Boolean {
+        return try {
+            val cm = connectivityManager
+            @Suppress("DEPRECATION")
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                val routes = cm.getLinkProperties(network)?.routes.orEmpty()
+                val hasSonyGw = routes.any { route ->
+                    (route.gateway as? Inet4Address)?.hostAddress == SONY_CAMERA_GATEWAY_IP
+                }
+                if (hasSonyGw) return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readActiveWifiInfo(preferredNetwork: Network? = null): WifiInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        val cm = connectivityManager
+        if (preferredNetwork != null) {
+            val info = cm.getNetworkCapabilities(preferredNetwork)?.transportInfo as? WifiInfo
+            if (info != null) return info
+        }
+        @Suppress("DEPRECATION")
+        val wifiNet = cm.allNetworks.firstOrNull { net ->
+            cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+        return wifiNet?.let { cm.getNetworkCapabilities(it)?.transportInfo as? WifiInfo }
+    }
+
+    // ── Nearby Camera Hotspot Detection ──────────────────────────────────
+
     fun scanNearbySavedCameras(
         savedCameras: List<SavedCamera>,
         triggerActiveScan: Boolean = false
     ): NearbyWifiStatus {
+        val permSnapshot = PermissionHelper.readSnapshot(appContext)
+        val gatewayActive = isSonyCameraGatewayActive()
         val currentSsid = getCurrentWifiSsid()
         val savedSsidSet = savedCameras.map { it.ssid }.toSet()
         val connectedMatch = currentSsid?.takeIf { it in savedSsidSet }
-        val isSonyDirect = currentSsid?.startsWith("DIRECT-", ignoreCase = true) == true
+        val isSonyDirect = currentSsid?.startsWith("DIRECT-", ignoreCase = true) == true || gatewayActive
 
         val detected = mutableSetOf<String>()
-        if (connectedMatch != null) detected.add(connectedMatch)
+        val bssidBySsid = mutableMapOf<String, String>()
+        if (connectedMatch != null) {
+            detected.add(connectedMatch)
+            getCurrentWifiBssid()?.let { bssidBySsid[connectedMatch] = it }
+        }
 
-        val hasLocationPerm = ContextCompat.checkSelfPermission(
-            appContext, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (hasLocationPerm) {
+        if (permSnapshot.wifiDiscoveryReady) {
             try {
                 if (triggerActiveScan) {
                     @Suppress("DEPRECATION")
@@ -116,6 +166,10 @@ class CameraWifiManager(private val appContext: Context) {
                     val ssid = cleanSsid(result.SSID) ?: continue
                     if (ssid in savedSsidSet) {
                         detected.add(ssid)
+                        val bssid = result.BSSID?.lowercase()
+                        if (SavedCamera.isValidBssid(bssid) && bssid != null) {
+                            bssidBySsid[ssid] = bssid
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -126,46 +180,87 @@ class CameraWifiManager(private val appContext: Context) {
         return NearbyWifiStatus(
             connectedCameraSsid = connectedMatch,
             detectedCameraSsids = detected,
-            isCurrentWifiSonyCamera = isSonyDirect || connectedMatch != null
+            detectedBssidBySsid = bssidBySsid,
+            isCurrentWifiSonyCamera = isSonyDirect || connectedMatch != null,
+            isCameraGatewayActive = gatewayActive,
+            readiness = permSnapshot.locationReadiness
         )
     }
 
-    // ── Connect Directly to Saved Camera Wi-Fi ───────────────────────────
+    // ── Direct Connect with BSSID-Backed Silent Reconnection ─────────────
 
     /**
      * Connects to [camera] directly from inside the app.
      *
-     * - If the phone is already connected to `camera.ssid`, binds the existing network directly.
-     * - On Android 10+ (API 29+), uses `WifiNetworkSpecifier` so the link is strictly scoped to
-     *   this app session and is torn down cleanly on [releaseWifi].
+     * On Android 10+ (API 29+), passes both exact `SSID` and `BSSID` whenever known so Android 11+
+     * matches its cached `mUserApprovedAccessPointMap` entry and connects **silently without any
+     * system Wi-Fi dialog** after the initial one-time user approval.
+     *
+     * If a BSSID-constrained attempt fails (e.g., camera MAC changed or QR `M:` differs from GO
+     * BSSID on a specific model), automatically falls back to SSID-only matching.
      */
     suspend fun connectToSavedCamera(
         camera: SavedCamera,
+        liveScannedBssid: String? = null,
         timeoutMs: Long = 28_000L,
         onNetworkLost: () -> Unit = {}
     ): Result<WifiLease> {
-        // Already on this camera's Wi-Fi? Bind immediately without prompting!
+        // Already on this camera's Wi-Fi (or Sony camera gateway 192.168.122.1)? Bind at once!
         val currentSsid = getCurrentWifiSsid()
-        if (currentSsid != null && currentSsid == camera.ssid) {
-            Log.i(TAG, "Already connected to ${camera.ssid}, binding existing Wi-Fi")
+        if ((currentSsid != null && currentSsid == camera.ssid) || isSonyCameraGatewayActive()) {
+            Log.i(TAG, "Already on camera Wi-Fi (${currentSsid ?: SONY_CAMERA_GATEWAY_IP}), binding existing network")
             val existing = tryBindExistingWifi()
-            val lease = WifiLease(existing, camera.ssid, isAppManaged = false)
+            val observedBssid = getCurrentWifiBssid(existing) ?: liveScannedBssid
+            val lease = WifiLease(existing, camera.ssid, isAppManaged = false, observedBssid = observedBssid)
             currentLease = lease
             return Result.success(lease)
         }
 
-        // Clean up any stale app-managed request first
         releaseWifi()
 
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            connectWithNetworkSpecifier(camera, timeoutMs, onNetworkLost)
-        } else {
-            connectLegacyWifi(camera, timeoutMs)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return connectLegacyWifi(camera, timeoutMs)
         }
+
+        val candidateBssid = liveScannedBssid?.takeIf { SavedCamera.isValidBssid(it) }
+            ?: camera.preferredBssid
+
+        if (candidateBssid != null) {
+            Log.i(TAG, "Requesting WifiNetworkSpecifier with exact SSID=${camera.ssid} + BSSID=$candidateBssid")
+            val bssidAttempt = connectWithNetworkSpecifier(
+                camera = camera,
+                bssid = candidateBssid,
+                timeoutMs = minOf(timeoutMs, 16_000L),
+                onNetworkLost = onNetworkLost
+            )
+            if (bssidAttempt.isSuccess) return bssidAttempt
+
+            // Only fall back to SSID-only when the failure wasn't an explicit cancellation or timeout
+            // after user saw the dialog — specifically helpful if QR `M:` differs from GO BSSID!
+            if (liveScannedBssid == null && camera.learnedBssid == null) {
+                Log.w(TAG, "QR MAC BSSID attempt failed for ${camera.ssid}, retrying with SSID-only")
+                return connectWithNetworkSpecifier(
+                    camera = camera,
+                    bssid = null,
+                    timeoutMs = timeoutMs,
+                    onNetworkLost = onNetworkLost
+                )
+            }
+            return bssidAttempt
+        }
+
+        Log.i(TAG, "Requesting WifiNetworkSpecifier with SSID=${camera.ssid} (initial connect)")
+        return connectWithNetworkSpecifier(
+            camera = camera,
+            bssid = null,
+            timeoutMs = timeoutMs,
+            onNetworkLost = onNetworkLost
+        )
     }
 
     private suspend fun connectWithNetworkSpecifier(
         camera: SavedCamera,
+        bssid: String?,
         timeoutMs: Long,
         onNetworkLost: () -> Unit
     ): Result<WifiLease> {
@@ -178,6 +273,12 @@ class CameraWifiManager(private val appContext: Context) {
         if (camera.password.isNotEmpty()) {
             specifierBuilder.setWpa2Passphrase(camera.password)
         }
+        if (!bssid.isNullOrBlank()) {
+            runCatching { MacAddress.fromString(bssid) }.getOrNull()?.let { mac ->
+                specifierBuilder.setBssid(mac)
+            }
+        }
+
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -189,14 +290,30 @@ class CameraWifiManager(private val appContext: Context) {
                 val callback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         val bound = cm.bindProcessToNetwork(network)
-                        Log.i(TAG, "WifiNetworkSpecifier onAvailable (${camera.ssid}) bound=$bound")
-                        val lease = WifiLease(network, camera.ssid, isAppManaged = true)
+                        val observedBssid = getCurrentWifiBssid(network) ?: bssid
+                        Log.i(TAG, "WifiNetworkSpecifier onAvailable (${camera.ssid}) bound=$bound bssid=$observedBssid")
+                        val lease = WifiLease(
+                            network = network,
+                            ssid = camera.ssid,
+                            isAppManaged = true,
+                            observedBssid = observedBssid
+                        )
                         currentLease = lease
                         if (cont.isActive) cont.resume(Result.success(lease))
                     }
 
+                    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val info = networkCapabilities.transportInfo as? WifiInfo
+                            val capBssid = info?.bssid?.lowercase()
+                            if (SavedCamera.isValidBssid(capBssid)) {
+                                currentLease = currentLease?.copy(observedBssid = capBssid)
+                            }
+                        }
+                    }
+
                     override fun onUnavailable() {
-                        Log.w(TAG, "WifiNetworkSpecifier onUnavailable (${camera.ssid})")
+                        Log.w(TAG, "WifiNetworkSpecifier onUnavailable (${camera.ssid}, bssid=$bssid)")
                         if (activeCallback === this) activeCallback = null
                         if (cont.isActive) {
                             cont.resume(Result.failure(Exception("Camera Wi-Fi unavailable or cancelled")))
@@ -263,7 +380,7 @@ class CameraWifiManager(private val appContext: Context) {
             while (System.currentTimeMillis() < deadline) {
                 if (getCurrentWifiSsid() == camera.ssid) {
                     val net = tryBindExistingWifi()
-                    val lease = WifiLease(net, camera.ssid, isAppManaged = true)
+                    val lease = WifiLease(net, camera.ssid, isAppManaged = true, observedBssid = getCurrentWifiBssid(net))
                     currentLease = lease
                     return Result.success(lease)
                 }
@@ -278,19 +395,13 @@ class CameraWifiManager(private val appContext: Context) {
 
     // ── Bind Currently Connected Wi-Fi (Manual Fallback) ─────────────────
 
-    /**
-     * 3-tier Wi-Fi binding fallback when the user connected to the camera hotspot manually
-     * in Android system settings.
-     */
     suspend fun bindCurrentWifi(onNetworkLost: () -> Unit = {}): WifiLease {
-        // Tier 1: bind existing active Wi-Fi network
         tryBindExistingWifi()?.let { net ->
-            val lease = WifiLease(net, getCurrentWifiSsid(), isAppManaged = false)
+            val lease = WifiLease(net, getCurrentWifiSsid(), isAppManaged = false, observedBssid = getCurrentWifiBssid(net))
             currentLease = lease
             return lease
         }
 
-        // Tier 2: wait briefly for Wi-Fi network callback
         val cm = connectivityManager
         val netFromCallback = withTimeoutOrNull(4_000L) {
             suspendCancellableCoroutine<Network?> { cont ->
@@ -321,8 +432,12 @@ class CameraWifiManager(private val appContext: Context) {
             }
         }
 
-        // Tier 3: proceed raw (works if mobile data is off)
-        val lease = WifiLease(netFromCallback, getCurrentWifiSsid(), isAppManaged = false)
+        val lease = WifiLease(
+            network = netFromCallback,
+            ssid = getCurrentWifiSsid(),
+            isAppManaged = false,
+            observedBssid = getCurrentWifiBssid(netFromCallback)
+        )
         currentLease = lease
         return lease
     }
@@ -330,6 +445,7 @@ class CameraWifiManager(private val appContext: Context) {
     private fun tryBindExistingWifi(): Network? {
         val cm = connectivityManager
         return try {
+            @Suppress("DEPRECATION")
             for (network in cm.allNetworks) {
                 val caps = cm.getNetworkCapabilities(network) ?: continue
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
@@ -347,12 +463,6 @@ class CameraWifiManager(private val appContext: Context) {
 
     // ── Release Camera Wi-Fi Cleanly ─────────────────────────────────────
 
-    /**
-     * Unbinds the process network and releases any `WifiNetworkSpecifier` request so Android
-     * immediately tears down the offline camera Wi-Fi and restores internet access.
-     *
-     * @return true if an app-managed camera Wi-Fi connection was released.
-     */
     fun releaseWifi(): Boolean {
         val wasAppManaged = currentLease?.isAppManaged == true
         val cm = connectivityManager

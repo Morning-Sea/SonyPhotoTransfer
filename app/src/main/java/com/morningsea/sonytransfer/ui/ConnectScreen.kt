@@ -3,6 +3,7 @@ package com.morningsea.sonytransfer.ui
 import android.content.Intent
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -69,6 +70,7 @@ import com.morningsea.sonytransfer.R
 import com.morningsea.sonytransfer.UiState
 import com.morningsea.sonytransfer.storage.AppSettings
 import com.morningsea.sonytransfer.storage.SavedCamera
+import com.morningsea.sonytransfer.util.LocationWifiReadiness
 import com.morningsea.sonytransfer.util.PermissionHelper
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -249,27 +251,48 @@ fun ConnectScreen(
                     // Saved cameras section
                     if (savedCameras.isNotEmpty()) {
                         item {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                            val readiness = state.nearbyWifi.readiness
+                            val scanStatusText = when (readiness) {
+                                LocationWifiReadiness.READY -> stringResource(R.string.connect_searching)
+                                LocationWifiReadiness.NEED_LOCATION_SERVICE ->
+                                    stringResource(R.string.connect_scan_need_location_service)
+                                LocationWifiReadiness.NEED_PERMISSION,
+                                LocationWifiReadiness.NEED_PRECISE_PERMISSION ->
+                                    stringResource(R.string.connect_scan_need_permission)
+                                LocationWifiReadiness.NEED_WIFI_ENABLED ->
+                                    stringResource(R.string.connect_scan_need_wifi)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = stringResource(R.string.connect_saved_cameras),
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = stringResource(R.string.connect_searching),
+                                    text = scanStatusText,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (readiness == LocationWifiReadiness.READY) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                    modifier = Modifier.clickable(enabled = readiness != LocationWifiReadiness.READY) {
+                                        when (readiness) {
+                                            LocationWifiReadiness.NEED_LOCATION_SERVICE ->
+                                                runCatching { context.startActivity(PermissionHelper.buildLocationSettingsIntent()) }
+                                            LocationWifiReadiness.NEED_WIFI_ENABLED ->
+                                                runCatching { context.startActivity(PermissionHelper.buildWifiSettingsIntent()) }
+                                            else -> onOpenSettings()
+                                        }
+                                    }
                                 )
                             }
                         }
 
                         items(savedCameras, key = { it.id }) { camera ->
-                            val isAlreadyWifi = state.nearbyWifi.connectedCameraSsid == camera.ssid
-                            val isDetectedNearby = camera.ssid in state.nearbyWifi.detectedCameraSsids
+                            val isAlreadyWifi = state.nearbyWifi.connectedCameraSsid == camera.ssid ||
+                                (savedCameras.size == 1 && state.nearbyWifi.isCameraGatewayActive)
+                            val isDetectedNearby = camera.ssid in state.nearbyWifi.detectedCameraSsids || isAlreadyWifi
                             SavedCameraCard(
                                 camera = camera,
                                 isAlreadyConnectedWifi = isAlreadyWifi,

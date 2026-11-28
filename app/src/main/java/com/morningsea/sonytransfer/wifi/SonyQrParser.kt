@@ -14,7 +14,9 @@ data class ParsedCameraQr(
 /**
  * Pure-Kotlin QR payload parser supporting:
  * 1. Sony proprietary camera QR codes:
- *    `W01:S:DIRECT-ab12:ZV-E10;P:e2hDfgho;C:ZV-E10;M:D44DA4A65459;`
+ *    - Compact ZV-E10 / Alpha form: `W01:S:10E1;P:e2hDfgho;C:ZV-E10;M:7AF5057DABDB;`
+ *      -> reconstructed full Wi-Fi Direct SSID: `DIRECT-10E1:ZV-E10`
+ *    - Full SSID form: `W01:S:DIRECT-ab12:DSC-RX100M7;P:e2hDfgho;C:DSC-RX100M7;M:D44DA4A65459;`
  * 2. Standard Wi-Fi QR codes:
  *    `WIFI:T:WPA;S:DIRECT-ab12:ZV-E10;P:e2hDfgho;H:false;;`
  */
@@ -39,10 +41,11 @@ object SonyQrParser {
 
         val rawModel = fields["C"]?.trim()?.takeIf { it.isNotEmpty() }
             ?: extractModelFromSsid(rawSsid)
+        val fullSsid = normalizeSonyDirectSsid(rawSsid, rawModel)
         val mac = fields["M"]?.trim()?.takeIf { it.isNotEmpty() }?.let { formatMac(it) }
 
         return ParsedCameraQr(
-            ssid = rawSsid,
+            ssid = fullSsid,
             password = password,
             modelName = rawModel,
             macAddress = mac
@@ -62,6 +65,23 @@ object SonyQrParser {
             modelName = model,
             macAddress = null
         )
+    }
+
+    /**
+     * Reconstructs Sony's full Wi-Fi Direct SSID (`DIRECT-<suffix>:<model>`) when the QR `S:`
+     * field only carries the 4-character identifier suffix (e.g. `10E1` + `ZV-E10` -> `DIRECT-10E1:ZV-E10`).
+     */
+    fun normalizeSonyDirectSsid(rawSsid: String, modelName: String?): String {
+        val trimmed = rawSsid.trim()
+        if (trimmed.startsWith("DIRECT-", ignoreCase = true)) {
+            return trimmed
+        }
+        val model = modelName?.trim().orEmpty()
+        return if (model.isNotEmpty()) {
+            "DIRECT-$trimmed:$model"
+        } else {
+            "DIRECT-$trimmed"
+        }
     }
 
     /**
@@ -115,7 +135,7 @@ object SonyQrParser {
         return out.toString()
     }
 
-    /** Extracts camera model name from Sony SSIDs like `DIRECT-ab12:ZV-E10` */
+    /** Extracts camera model name from Sony SSIDs like `DIRECT-10E1:ZV-E10` */
     fun extractModelFromSsid(ssid: String): String? {
         val idx = ssid.indexOf(':')
         if (idx in 1 until ssid.length - 1) {

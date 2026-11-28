@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
@@ -255,6 +256,97 @@ object ExifHelper {
         return applyOrientation(raw, orientation)
     }
 
+    /**
+     * Reads EXIF Orientation directly from in-memory JPEG bytes (such as PTP GetThumb output).
+     */
+    fun readOrientationFromBytes(bytes: ByteArray): Int {
+        if (bytes.size < 16) return ExifInterface.ORIENTATION_UNDEFINED
+        return try {
+            ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_UNDEFINED
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_UNDEFINED
+        }
+    }
+
+    /**
+     * Decodes a thumbnail JPEG byte array with proper EXIF orientation correction and bounded
+     * dimensions so portrait thumbnails from Sony cameras display upright immediately.
+     */
+    fun decodeThumbnailBitmap(
+        bytes: ByteArray,
+        knownOrientation: Int? = null,
+        imageWidth: Int = 0,
+        imageHeight: Int = 0,
+        maxEdgePx: Int = 420
+    ): Bitmap? {
+        return try {
+            val thumbExifOrient = readOrientationFromBytes(bytes)
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            val scaled = if (raw.width > maxEdgePx || raw.height > maxEdgePx) {
+                val scale = maxEdgePx.toFloat() / maxOf(raw.width, raw.height)
+                val s = Bitmap.createScaledBitmap(
+                    raw,
+                    (raw.width * scale).toInt().coerceAtLeast(1),
+                    (raw.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+                if (s != raw) raw.recycle()
+                s
+            } else {
+                raw
+            }
+
+            val resolvedOrientation = resolveThumbnailOrientation(
+                thumbExifOrientation = thumbExifOrient,
+                knownFullOrientation = knownOrientation,
+                imageWidth = imageWidth,
+                imageHeight = imageHeight,
+                thumbWidth = scaled.width,
+                thumbHeight = scaled.height
+            )
+            applyOrientation(scaled, resolvedOrientation)
+        } catch (e: Exception) {
+            Log.w(TAG, "decodeThumbnailBitmap failed: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Pure orientation decision helper (unit-tested):
+     * 1. Prefer EXIF orientation embedded inside the thumbnail itself.
+     * 2. Fall back to full-image EXIF orientation if previously read/cached.
+     * 3. If both are absent/normal, check whether PTP ObjectInfo reports portrait dimensions
+     *    (`imageHeight > imageWidth`) while the thumbnail pixels are still landscape.
+     */
+    fun resolveThumbnailOrientation(
+        thumbExifOrientation: Int,
+        knownFullOrientation: Int?,
+        imageWidth: Int,
+        imageHeight: Int,
+        thumbWidth: Int,
+        thumbHeight: Int
+    ): Int {
+        if (thumbExifOrientation != ExifInterface.ORIENTATION_UNDEFINED &&
+            thumbExifOrientation != ExifInterface.ORIENTATION_NORMAL
+        ) {
+            return thumbExifOrientation
+        }
+        if (knownFullOrientation != null &&
+            knownFullOrientation != ExifInterface.ORIENTATION_UNDEFINED &&
+            knownFullOrientation != ExifInterface.ORIENTATION_NORMAL
+        ) {
+            return knownFullOrientation
+        }
+        if (imageWidth > 0 && imageHeight > imageWidth && thumbWidth > thumbHeight) {
+            // Sony portrait thumbnails without EXIF are stored sensor-native (rotated 90° CW -> need 270° / 90° CCW)
+            return ExifInterface.ORIENTATION_ROTATE_270
+        }
+        return ExifInterface.ORIENTATION_NORMAL
+    }
+
     fun decodeSampledBytes(bytes: ByteArray, orientation: Int, maxEdgePx: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -277,7 +369,7 @@ object ExifHelper {
         return sample
     }
 
-    private fun applyOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+    fun applyOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
         val matrix = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)

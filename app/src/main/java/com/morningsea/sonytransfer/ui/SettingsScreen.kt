@@ -1,6 +1,5 @@
 package com.morningsea.sonytransfer.ui
 
-import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -22,8 +21,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -31,7 +30,6 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -62,6 +60,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -78,7 +80,11 @@ import com.morningsea.sonytransfer.storage.SavedCamera
 import com.morningsea.sonytransfer.storage.StorageMode
 import com.morningsea.sonytransfer.storage.ThemeMode
 import com.morningsea.sonytransfer.transfer.formatFileSize
+import com.morningsea.sonytransfer.util.LocationWifiReadiness
 import com.morningsea.sonytransfer.util.PermissionHelper
+
+private const val GITHUB_REPO_RELEASES_BASE =
+    "https://github.com/Morning-Sea/SonyPhotoTransfer/releases/tag/v"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -116,12 +122,6 @@ fun SettingsScreen(
 
     val multiPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        permSnapshot = PermissionHelper.readSnapshot(context)
-    }
-
-    val singlePermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
     ) {
         permSnapshot = PermissionHelper.readSnapshot(context)
     }
@@ -225,8 +225,16 @@ fun SettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(cam.displayTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                    Text(cam.ssid, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        cam.displayTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        cam.ssid,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                                 IconButton(onClick = { onDeleteCamera(cam.id) }) {
                                     Icon(
@@ -326,15 +334,35 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 3.5: Permissions & Background Keep-Alive (explicit active request triggers)
+            // Section 4: Permissions & Background (checks both app permissions AND system toggles)
             item {
+                val locReadiness = permSnapshot.locationReadiness
+                val locSubtitle = when (locReadiness) {
+                    LocationWifiReadiness.READY -> stringResource(R.string.perm_wifi_location_desc)
+                    LocationWifiReadiness.NEED_PERMISSION -> stringResource(R.string.perm_wifi_location_desc)
+                    LocationWifiReadiness.NEED_PRECISE_PERMISSION ->
+                        stringResource(R.string.perm_wifi_location_need_precise)
+                    LocationWifiReadiness.NEED_LOCATION_SERVICE ->
+                        stringResource(R.string.perm_wifi_location_need_service)
+                    LocationWifiReadiness.NEED_WIFI_ENABLED ->
+                        stringResource(R.string.perm_wifi_location_need_wifi)
+                }
+                val locActionLabel = when (locReadiness) {
+                    LocationWifiReadiness.READY -> stringResource(R.string.perm_status_granted)
+                    LocationWifiReadiness.NEED_PERMISSION -> stringResource(R.string.perm_status_request)
+                    LocationWifiReadiness.NEED_PRECISE_PERMISSION -> stringResource(R.string.perm_status_upgrade_precise)
+                    LocationWifiReadiness.NEED_LOCATION_SERVICE -> stringResource(R.string.perm_status_enable_location)
+                    LocationWifiReadiness.NEED_WIFI_ENABLED -> stringResource(R.string.perm_status_enable_wifi)
+                }
+
                 SettingsGroupCard(title = stringResource(R.string.settings_section_permissions)) {
                     PermissionActionRow(
                         icon = Icons.Default.BatteryChargingFull,
                         title = stringResource(R.string.perm_battery_title),
                         subtitle = stringResource(R.string.perm_battery_desc),
                         granted = permSnapshot.batteryOptimizationIgnored,
-                        onRequest = {
+                        actionLabel = stringResource(R.string.perm_status_request),
+                        onAction = {
                             runCatching {
                                 context.startActivity(PermissionHelper.buildBatteryOptimizationIntent(context))
                             }.onFailure {
@@ -348,17 +376,21 @@ fun SettingsScreen(
                     PermissionActionRow(
                         icon = Icons.Default.LocationOn,
                         title = stringResource(R.string.perm_wifi_location_title),
-                        subtitle = stringResource(R.string.perm_wifi_location_desc),
-                        granted = permSnapshot.wifiLocationGranted,
-                        onRequest = { multiPermLauncher.launch(PermissionHelper.wifiLocationPermissions()) }
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    PermissionActionRow(
-                        icon = Icons.Default.CameraAlt,
-                        title = stringResource(R.string.perm_camera_title),
-                        subtitle = stringResource(R.string.perm_camera_desc),
-                        granted = permSnapshot.cameraGranted,
-                        onRequest = { singlePermLauncher.launch(Manifest.permission.CAMERA) }
+                        subtitle = locSubtitle,
+                        granted = locReadiness == LocationWifiReadiness.READY,
+                        actionLabel = locActionLabel,
+                        onAction = {
+                            when (locReadiness) {
+                                LocationWifiReadiness.NEED_PERMISSION,
+                                LocationWifiReadiness.NEED_PRECISE_PERMISSION ->
+                                    multiPermLauncher.launch(PermissionHelper.wifiLocationPermissions())
+                                LocationWifiReadiness.NEED_LOCATION_SERVICE ->
+                                    runCatching { context.startActivity(PermissionHelper.buildLocationSettingsIntent()) }
+                                LocationWifiReadiness.NEED_WIFI_ENABLED ->
+                                    runCatching { context.startActivity(PermissionHelper.buildWifiSettingsIntent()) }
+                                LocationWifiReadiness.READY -> Unit
+                            }
+                        }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     PermissionActionRow(
@@ -366,7 +398,8 @@ fun SettingsScreen(
                         title = stringResource(R.string.perm_storage_title),
                         subtitle = stringResource(R.string.perm_storage_desc),
                         granted = permSnapshot.storageGranted,
-                        onRequest = { multiPermLauncher.launch(PermissionHelper.storagePermissions()) }
+                        actionLabel = stringResource(R.string.perm_status_request),
+                        onAction = { multiPermLauncher.launch(PermissionHelper.storagePermissions()) }
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -375,7 +408,8 @@ fun SettingsScreen(
                             title = stringResource(R.string.perm_notifications_title),
                             subtitle = stringResource(R.string.perm_notifications_desc),
                             granted = permSnapshot.notificationsGranted,
-                            onRequest = { multiPermLauncher.launch(PermissionHelper.notificationPermissions()) }
+                            actionLabel = stringResource(R.string.perm_status_request),
+                            onAction = { multiPermLauncher.launch(PermissionHelper.notificationPermissions()) }
                         )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -389,7 +423,7 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            Icons.Default.OpenInNew,
+                            Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp)
@@ -405,28 +439,45 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 4: About
+            // Section 5: About (Version + GitHub Release direct jump)
             item {
+                val releaseUrl = "$GITHUB_REPO_RELEASES_BASE${BuildConfig.VERSION_NAME}"
                 SettingsGroupCard(title = stringResource(R.string.settings_section_about)) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl)))
+                                }
+                            }
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(stringResource(R.string.settings_version_title), style = MaterialTheme.typography.bodyMedium)
+                        Icon(
+                            imageVector = GitHubIcon,
+                            contentDescription = "GitHub",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "v${BuildConfig.VERSION_NAME}",
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = "${stringResource(R.string.settings_version_title)} v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_github_release),
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Text(
-                            text = stringResource(R.string.settings_protocol_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -461,6 +512,47 @@ fun SettingsScreen(
             }
         )
     }
+}
+
+/** Clean vector GitHub mark (24x24) matching Material iconography */
+private val GitHubIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "GitHub",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(12f, 2f)
+            curveTo(6.477f, 2f, 2f, 6.484f, 2f, 12.017f)
+            curveTo(2f, 16.442f, 4.865f, 20.197f, 8.839f, 21.522f)
+            curveTo(9.339f, 21.614f, 9.521f, 21.305f, 9.521f, 21.039f)
+            curveTo(9.521f, 20.802f, 9.512f, 20.011f, 9.508f, 19.172f)
+            curveTo(6.726f, 19.778f, 6.139f, 17.99f, 6.139f, 17.99f)
+            curveTo(5.684f, 16.832f, 5.029f, 16.524f, 5.029f, 16.524f)
+            curveTo(4.121f, 15.902f, 5.098f, 15.915f, 5.098f, 15.915f)
+            curveTo(6.101f, 15.985f, 6.629f, 16.947f, 6.629f, 16.947f)
+            curveTo(7.521f, 18.478f, 8.97f, 18.036f, 9.539f, 17.779f)
+            curveTo(9.631f, 17.132f, 9.889f, 16.69f, 10.175f, 16.44f)
+            curveTo(7.954f, 16.187f, 5.62f, 15.327f, 5.62f, 11.49f)
+            curveTo(5.62f, 10.397f, 6.01f, 9.503f, 6.649f, 8.803f)
+            curveTo(6.546f, 8.55f, 6.203f, 7.532f, 6.747f, 6.153f)
+            curveTo(6.747f, 6.153f, 7.586f, 5.884f, 9.497f, 7.18f)
+            curveTo(10.295f, 6.958f, 11.15f, 6.847f, 12f, 6.843f)
+            curveTo(12.85f, 6.847f, 13.705f, 6.958f, 14.505f, 7.18f)
+            curveTo(16.414f, 5.884f, 17.251f, 6.153f, 17.251f, 6.153f)
+            curveTo(17.797f, 7.532f, 17.454f, 8.55f, 17.351f, 8.803f)
+            curveTo(17.991f, 9.503f, 18.379f, 10.397f, 18.379f, 11.49f)
+            curveTo(18.379f, 15.337f, 16.041f, 16.184f, 13.813f, 16.432f)
+            curveTo(14.172f, 16.742f, 14.492f, 17.354f, 14.492f, 18.29f)
+            curveTo(14.492f, 19.632f, 14.48f, 20.715f, 14.48f, 21.039f)
+            curveTo(14.48f, 21.308f, 14.66f, 21.62f, 15.167f, 21.521f)
+            curveTo(19.137f, 20.193f, 22f, 16.44f, 22f, 12.017f)
+            curveTo(22f, 6.484f, 17.522f, 2f, 12f, 2f)
+            close()
+        }
+    }.build()
 }
 
 @Composable
@@ -511,7 +603,7 @@ private fun SettingsSwitchRow(
 
 @Composable
 private fun SettingsClickableRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     title: String,
     subtitle: String,
     onClick: () -> Unit
@@ -540,16 +632,17 @@ private fun SettingsClickableRow(
 
 @Composable
 private fun PermissionActionRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     title: String,
     subtitle: String,
     granted: Boolean,
-    onRequest: () -> Unit
+    actionLabel: String,
+    onAction: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !granted, onClick = onRequest)
+            .clickable(enabled = !granted, onClick = onAction)
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -591,10 +684,10 @@ private fun PermissionActionRow(
             }
         } else {
             FilledTonalButton(
-                onClick = onRequest,
+                onClick = onAction,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                Text(stringResource(R.string.perm_status_request))
+                Text(actionLabel)
             }
         }
     }

@@ -71,12 +71,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
@@ -532,10 +529,6 @@ private fun PhotoGridTile(
     val cornerRadius by animateDpAsState(targetValue = if (isSelected) 14.dp else 8.dp, label = "corner")
     val shape = RoundedCornerShape(cornerRadius)
 
-    val desaturatedFilter = remember {
-        ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.2f) })
-    }
-
     val (badgeBg, badgeLabel) = when (item.photoType) {
         PhotoType.JPEG -> MaterialTheme.colorScheme.secondaryContainer to "JPG"
         PhotoType.RAW -> MaterialTheme.colorScheme.tertiaryContainer to "RAW"
@@ -570,17 +563,13 @@ private fun PhotoGridTile(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = item.filename,
                 contentScale = ContentScale.Crop,
-                colorFilter = if (isDownloaded && !isSelected) desaturatedFilter else null,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .alpha(if (isDownloaded && !isSelected) 0.50f else 1f)
+                modifier = Modifier.fillMaxSize()
             )
         } else {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(6.dp)
-                    .alpha(if (isDownloaded && !isSelected) 0.5f else 1f),
+                    .padding(6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -593,32 +582,71 @@ private fun PhotoGridTile(
             }
         }
 
-        // Top-left format badge (+ video play cue)
-        Surface(
-            color = badgeBg.copy(alpha = 0.92f),
-            shape = RoundedCornerShape(6.dp),
+        // Gentle dark dimming overlay for downloaded items (preserves natural photo colors)
+        if (isDownloaded && !isSelected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.34f))
+            )
+        }
+
+        // Top-left format badge + compact downloaded pill (never obstructs subject center)
+        Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(5.dp)
+                .padding(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+            Surface(
+                color = badgeBg.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(6.dp)
             ) {
-                if (item.photoType == PhotoType.VIDEO) {
-                    Icon(
-                        Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        tint = badgeFg,
-                        modifier = Modifier.size(11.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    if (item.photoType == PhotoType.VIDEO) {
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = badgeFg,
+                            modifier = Modifier.size(11.dp)
+                        )
+                    }
+                    Text(
+                        text = badgeLabel,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeFg
                     )
                 }
-                Text(
-                    text = badgeLabel,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = badgeFg
-                )
+            }
+            if (isDownloaded) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.62f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.CloudDone,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(10.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            text = stringResource(R.string.badge_downloaded),
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White
+                        )
+                    }
+                }
             }
         }
 
@@ -647,35 +675,6 @@ private fun PhotoGridTile(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.padding(3.dp)
-                    )
-                }
-            }
-        }
-
-        // Downloaded badge when already saved
-        if (isDownloaded) {
-            Surface(
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier
-                    .align(Alignment.Center)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                ) {
-                    Icon(
-                        Icons.Default.CloudDone,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Spacer(Modifier.width(3.dp))
-                    Text(
-                        text = stringResource(R.string.badge_downloaded),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
