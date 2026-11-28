@@ -110,9 +110,19 @@ public class PtpIpSession implements PtpTransport.Session {
         PtpOperation.Response response = PtpOperation.createResponse(request);
 
         while (status != TransactionStatus.RESPONSE_RECEIVED) {
-            // takeBlocking
+            // takeBlocking with cancellation & closed-connection awareness
             PtpIpPacket packet = null;
-            while (packet == null) {try {packet = mTransactionPacketInQueue.take();} catch (InterruptedException e) {}}
+            while (packet == null) {
+                if (Thread.currentThread().isInterrupted() || mPtpIpConnection.isClosed()) {
+                    throw new PtpIpExceptions.IOError(new IOException("Transaction cancelled or connection closed"));
+                }
+                try {
+                    packet = mTransactionPacketInQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new PtpIpExceptions.IOError(new IOException("Transaction interrupted", e));
+                }
+            }
 
             // if Error --> throw Exception
             PtpIpExceptions.testError(packet);
@@ -122,7 +132,10 @@ public class PtpIpSession implements PtpTransport.Session {
                 PtpIpPacket subPacket = ((PtpIpPacket.LoadStatus) packet).mLoadedPacket;
                 if ((subPacket instanceof PtpIpPacket.Data) || (subPacket instanceof PtpIpPacket.EndData)) {
                     testStatus(status, new TransactionStatus[]{TransactionStatus.DATA_STARTED, TransactionStatus.DATA_ENDED}, packet);
-                    if (listener != null) listener.onDataLoaded(request, dataIn.size() + ((PtpIpPacket.LoadStatus) packet).mLoadedBytes - 8, dataIn.size() + dataRemaining);
+                    if (listener != null) {
+                        long partial = Math.max(0L, ((PtpIpPacket.LoadStatus) packet).mLoadedBytes - 8L);
+                        listener.onDataLoaded(request, dataIn.size() + partial, dataIn.size() + dataRemaining);
+                    }
                 }
             }
 

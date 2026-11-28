@@ -1,0 +1,225 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SonyTransfer</string>
+
+    <!-- Common -->
+    <string name="action_back">返回</string>
+    <string name="action_close">關閉</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_confirm">確認</string>
+    <string name="action_retry">重試</string>
+    <string name="action_delete">刪除</string>
+    <string name="action_save">儲存</string>
+    <string name="action_done">完成</string>
+    <string name="action_settings">設定</string>
+    <string name="action_disconnect">中斷連線</string>
+    <string name="action_refresh">重新整理</string>
+
+    <!-- Connect Screen -->
+    <string name="connect_hero_title">Sony 相機快傳</string>
+    <string name="connect_hero_subtitle">簡潔穩定的 Sony 相機 Wi-Fi 照片與影片直傳工具</string>
+    <string name="connect_scan_qr">掃碼新增相機</string>
+    <string name="connect_manual_wifi">直連目前 Wi-Fi</string>
+    <string name="connect_add_camera">新增相機</string>
+    <string name="connect_saved_cameras">已儲存的相機</string>
+    <string name="connect_button">連線</string>
+    <string name="connect_nearby_ready">偵測到相機熱點</string>
+    <string name="connect_already_wifi">已連線至此相機 Wi-Fi</string>
+    <string name="connect_searching">正在搜尋已儲存的相機熱點…</string>
+    <string name="connect_auto_connect_on">已開啟偵測到相機自動連線</string>
+    <string name="connect_auto_connect_paused">手動中斷後已暫停本次自動重連</string>
+    <string name="connect_guide_title">首次使用步驟</string>
+    <string name="connect_guide_step_1">相機操作：MENU → 網路 → 傳送至智慧型手機</string>
+    <string name="connect_guide_step_2">讓相機螢幕顯示連線 QR Code</string>
+    <string name="connect_guide_step_3">點擊「掃碼新增相機」，首次掃碼後會儲存密碼，日後一鍵或自動連線</string>
+    <string name="connect_guide_step_4">中斷連線後將自動釋放相機 Wi-Fi，手機立即恢復上網</string>
+    <string name="connect_camera_wifi_still_active">目前仍透過系統設定連線至無法上網的相機 Wi-Fi。</string>
+    <string name="connect_open_wifi_settings">開啟 Wi-Fi 設定</string>
+
+    <!-- Connection States -->
+    <string name="status_ready">準備就緒</string>
+    <string name="status_connecting_wifi">正在連線至熱點 %1$s…</string>
+    <string name="status_binding_wifi">正在綁定相機網路…</string>
+    <string name="status_connecting_ptp">正在建立 PTP/IP 連線 (%1$s:15740)…</string>
+    <string name="status_listing_photos">已連線 %1$s，正在讀取媒體清單…</string>
+    <string name="status_scanning_local">正在比對本機已下載檔案…</string>
+    <string name="status_connected_summary">%1$d 項 · %2$s</string>
+    <string name="status_wifi_disconnected">相機 Wi-Fi 已中斷</string>
+    <string name="status_wifi_released">已中斷連線並釋放相機 Wi-Fi</string>
+    <string name="error_wifi_connect_failed">無法連線至相機熱點「%1$s」。請確認相機正停留在「傳送至智慧型手機」畫面後重試。</string>
+    <string name="error_ptp_connect_failed">無法連線至相機 %1$s:15740。\n\n詳細資訊：%2$s\n\n請確認：\n1. 相機處於「傳送至智慧型手機」模式\n2. 手機已連線至相機熱點\n3. 若網路綁定失敗，請嘗試暫時關閉行動數據</string>
+    <string name="error_list_failed">讀取相機清單失敗：%1$s</string>
+    <string name="error_no_photos">相機記憶卡中未找到照片或影片。</string>
+
+    <!-- QR Scanner Screen -->
+    <string name="qr_title">新增 Sony 相機</string>
+    <string name="qr_subtitle">對準相機螢幕上的連線 QR Code</string>
+    <string name="qr_tab_scan">掃描 QR Code</string>
+    <string name="qr_tab_manual">手動輸入</string>
+    <string name="qr_torch_toggle">切換手電筒</string>
+    <string name="qr_permission_required">需要相機權限以掃描相機螢幕上的連線 QR Code。</string>
+    <string name="qr_grant_permission">授予相機權限</string>
+    <string name="qr_invalid_code">無法辨識的相機 Wi-Fi QR Code</string>
+    <string name="qr_parsed_success">已儲存相機：%1$s</string>
+    <string name="qr_manual_ssid">Wi-Fi 名稱（SSID）</string>
+    <string name="qr_manual_ssid_hint">例如 DIRECT-ab12:ZV-E10</string>
+    <string name="qr_manual_password">Wi-Fi 密碼</string>
+    <string name="qr_manual_model">相機名稱（選填）</string>
+    <string name="qr_manual_model_hint">例如 ZV-E10</string>
+    <string name="qr_manual_tip">提示：在 Sony 相機顯示 QR Code 時按下機身的「刪除（垃圾桶）」鍵，即可切換顯示文字 SSID 與密碼。</string>
+    <string name="qr_save_and_connect">儲存並連線</string>
+
+    <!-- Gallery Screen -->
+    <string name="filter_all">全部 (%1$d)</string>
+    <string name="filter_undownloaded">未下載 (%1$d)</string>
+    <string name="filter_jpg">JPG (%1$d)</string>
+    <string name="filter_raw">RAW (%1$d)</string>
+    <string name="filter_video">影片 (%1$d)</string>
+    <string name="date_today">今天</string>
+    <string name="date_yesterday">昨天</string>
+    <string name="date_unknown">未知日期</string>
+    <string name="date_group_count">共 %1$d 項</string>
+    <string name="date_group_downloaded">已存 %1$d</string>
+    <string name="select_day">全選本日</string>
+    <string name="deselect_day">取消本日</string>
+    <string name="badge_downloaded">已下載</string>
+    <string name="selection_summary">已選 %1$d 項 · %2$s</string>
+    <string name="selection_none">點按預覽原圖，長按或點圓圈多選</string>
+    <string name="action_select_menu">批次選擇</string>
+    <string name="action_select_undownloaded">全選未下載照片</string>
+    <string name="action_select_all_visible">全選目前清單</string>
+    <string name="action_select_jpg">僅選 JPG</string>
+    <string name="action_select_raw">僅選 RAW</string>
+    <string name="action_select_video">僅選影片</string>
+    <string name="action_invert_selection">反選</string>
+    <string name="action_clear_selection">清除選取</string>
+    <string name="action_transfer">傳輸 (%1$d)</string>
+    <string name="empty_filter_result">此篩選條件下沒有項目</string>
+    <string name="pending_resume_banner">上次有 %1$d 個未完成的傳輸任務</string>
+    <string name="pending_resume_action">繼續傳輸</string>
+    <string name="pending_dismiss_action">忽略</string>
+
+    <!-- Photo Viewer & EXIF -->
+    <string name="viewer_loading_full">正在載入原圖…</string>
+    <string name="viewer_loading_raw">正在擷取 RAW 預覽圖與 EXIF…</string>
+    <string name="viewer_load_failed">原圖載入失敗</string>
+    <string name="viewer_video_notice">影片不透過 Wi-Fi 線上載入原檔，下載後即可在本機流暢播放。</string>
+    <string name="viewer_open_local_video">播放本機影片</string>
+    <string name="viewer_download_this">下載此項</string>
+    <string name="viewer_already_saved">已儲存至手機</string>
+    <string name="viewer_exif_title">拍攝參數與 EXIF 資訊</string>
+    <string name="exif_loading">正在讀取 EXIF 資訊…</string>
+    <string name="exif_unavailable">無可用的 EXIF 拍攝資訊</string>
+    <string name="exif_camera">相機型號</string>
+    <string name="exif_lens">鏡頭</string>
+    <string name="exif_aperture">光圈</string>
+    <string name="exif_shutter">快門速度</string>
+    <string name="exif_iso">ISO 感光度</string>
+    <string name="exif_focal_length">焦距</string>
+    <string name="exif_exposure_bias">曝光補償</string>
+    <string name="exif_white_balance">白平衡</string>
+    <string name="exif_metering">測光模式</string>
+    <string name="exif_flash">閃光燈</string>
+    <string name="exif_dimensions">解析度</string>
+    <string name="exif_file_size">檔案大小</string>
+    <string name="exif_capture_time">拍攝時間</string>
+    <string name="exif_filename">檔案名稱</string>
+
+    <!-- Transfer Queue & Recovery -->
+    <string name="transfer_title_active">正在傳輸 (%1$d/%2$d)</string>
+    <string name="transfer_title_reconnecting">網路重連中 (%1$d/%2$d)…</string>
+    <string name="transfer_title_paused">傳輸已暫停</string>
+    <string name="transfer_title_done">傳輸完成</string>
+    <string name="transfer_summary_speed">速度：%1$s</string>
+    <string name="transfer_summary_eta">剩餘：%1$s</string>
+    <string name="transfer_eta_calculating">計算中…</string>
+    <string name="transfer_eta_seconds">剩餘 %1$d 秒</string>
+    <string name="transfer_eta_minutes">剩餘 %1$d 分 %2$d 秒</string>
+    <string name="transfer_eta_hours">剩餘 %1$d 小時 %2$d 分</string>
+    <string name="transfer_status_queued">排隊中</string>
+    <string name="transfer_status_downloading">傳輸中</string>
+    <string name="transfer_status_reconnecting">網路波動，正在自動重連…</string>
+    <string name="transfer_status_completed">已儲存</string>
+    <string name="transfer_status_failed">傳輸失敗</string>
+    <string name="transfer_status_paused">已暫停</string>
+    <string name="transfer_status_skipped">已略過（本機已存在）</string>
+    <string name="transfer_stop_after_current_hint">將於目前檔案傳完後自動暫停…</string>
+    <string name="transfer_resume_remaining">繼續傳輸剩餘 (%1$d)</string>
+    <string name="transfer_retry_failed">重試失敗項 (%1$d)</string>
+    <string name="transfer_clear_done">關閉佇列</string>
+    <string name="transfer_minimize">收合至背景</string>
+    <string name="transfer_mini_bar">%1$d/%2$d · %3$s · %4$s</string>
+    <string name="transfer_mini_paused">已暫停 · 剩餘 %1$d 項</string>
+    <string name="transfer_mini_done">已儲存 %1$d/%2$d 項</string>
+
+    <!-- Anti-mistouch Cancel Dialog -->
+    <string name="cancel_dialog_title">確認暫停傳輸？</string>
+    <string name="cancel_dialog_body_progress">目前正在傳輸 %1$s（已傳 %2$d%%）。已完成的檔案會安全保留，剩餘項目也會留在佇列中隨時一鍵續傳。</string>
+    <string name="cancel_dialog_body_simple">已完成的檔案會保留，剩餘項目將留在佇列中隨時可一鍵繼續。</string>
+    <string name="cancel_dialog_keep_going">繼續傳輸</string>
+    <string name="cancel_dialog_stop_after_current">傳完目前檔案後停止</string>
+    <string name="cancel_dialog_stop_now">立即中止</string>
+
+    <!-- Foreground Service Notification -->
+    <string name="notif_channel_transfer_name">照片與影片傳輸</string>
+    <string name="notif_channel_transfer_desc">在背景傳輸相機照片與大影片時維持連線並顯示即時速度與剩餘時間</string>
+    <string name="notif_transfer_title">正在傳輸 %1$d/%2$d：%3$s</string>
+    <string name="notif_transfer_reconnecting">網路波動，正在嘗試自動重連 (%1$d/3)…</string>
+    <string name="notif_transfer_done_title">傳輸已完成</string>
+    <string name="notif_transfer_done_body">成功儲存 %1$d / %2$d 個檔案</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_title">設定</string>
+    <string name="settings_section_connection">相機與連線</string>
+    <string name="settings_auto_connect_title">偵測到相機自動連線 Wi-Fi</string>
+    <string name="settings_auto_connect_desc">在首頁偵測到已儲存的相機熱點時自動發起直連</string>
+    <string name="settings_saved_cameras_title">已儲存的相機 (%1$d)</string>
+    <string name="settings_saved_cameras_empty">尚未儲存任何相機</string>
+    <string name="settings_section_storage">儲存位置與去重</string>
+    <string name="settings_storage_location_title">下載儲存位置</string>
+    <string name="settings_storage_preset_dcim">DCIM/SonyTransfer（預設）</string>
+    <string name="settings_storage_preset_pictures">Pictures/SonyTransfer</string>
+    <string name="settings_storage_preset_camera">DCIM/Camera</string>
+    <string name="settings_storage_custom_folder">選擇自訂資料夾（SAF）…</string>
+    <string name="settings_storage_saf_label">自訂資料夾：%1$s</string>
+    <string name="settings_storage_saf_invalid">自訂資料夾不可用，已回退至 DCIM/SonyTransfer</string>
+    <string name="settings_organize_date_title">依拍攝日期建立子資料夾</string>
+    <string name="settings_organize_date_desc">在儲存路徑下依 YYYY-MM-DD 自動分類存放檔案</string>
+    <string name="settings_clear_cache_title">清除縮圖與預覽快取</string>
+    <string name="settings_clear_cache_desc">目前快取大小：%1$s</string>
+    <string name="settings_cache_cleared">快取已清除</string>
+    <string name="settings_section_appearance">外觀與語言</string>
+    <string name="settings_theme_title">主題外觀</string>
+    <string name="settings_theme_system">跟隨系統</string>
+    <string name="settings_theme_light">淺色模式</string>
+    <string name="settings_theme_dark">深色模式</string>
+    <string name="settings_dynamic_color_title">Material You 動態配色</string>
+    <string name="settings_dynamic_color_desc">依據系統桌布自動產生配色（Android 12+）</string>
+    <string name="settings_language_title">應用程式語言</string>
+    <string name="settings_language_system">跟隨系統</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_zh_cn">简体中文</string>
+    <string name="settings_language_zh_tw">繁體中文</string>
+    <string name="settings_language_ja">日本語</string>
+    <string name="settings_section_permissions">權限與背景保活</string>
+    <string name="perm_status_granted">已授權</string>
+    <string name="perm_status_request">立即申請</string>
+    <string name="perm_status_open_settings">系統設定</string>
+    <string name="perm_wifi_location_title">位置與附近 Wi-Fi 權限</string>
+    <string name="perm_wifi_location_desc">用於自動偵測附近已儲存的相機熱點並讀取目前 Wi-Fi 名稱</string>
+    <string name="perm_camera_title">相機權限（掃碼連相機）</string>
+    <string name="perm_camera_desc">用於掃描 Sony 相機螢幕上的 Wi-Fi 連線 QR Code</string>
+    <string name="perm_storage_title">相簿與媒體讀取權限</string>
+    <string name="perm_storage_desc">用於掃描本機資料夾已有檔案，實現自動下載去重</string>
+    <string name="perm_notifications_title">通知權限（進度列）</string>
+    <string name="perm_notifications_desc">用於在通知列顯示背景傳輸速度與剩餘時間</string>
+    <string name="perm_battery_title">允許完全背景行為（忽略電池最佳化）</string>
+    <string name="perm_battery_desc">防止系統在鎖屏或切換背景時中斷大影片傳輸（點擊直接開啟系統授權視窗）</string>
+    <string name="perm_open_system_details">開啟系統應用程式權限頁</string>
+    <string name="perm_banner_missing_title">部分必要權限或背景保活尚未開啟，可能影響自動偵測與背景傳輸</string>
+    <string name="perm_banner_action">去授權</string>
+    <string name="settings_section_about">關於</string>
+    <string name="settings_version_title">版本</string>
+    <string name="settings_protocol_title">傳輸協定</string>
+    <string name="settings_protocol_desc">PTP/IP 直連（ISO 15740，連接埠 15740）· 大檔串流傳輸</string>
+</resources>

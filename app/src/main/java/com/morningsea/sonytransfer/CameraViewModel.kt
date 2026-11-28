@@ -1,15 +1,35 @@
 package com.morningsea.sonytransfer
 
 import android.app.Application
-import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
+import android.util.LruCache
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.CoroutineScope
+import com.morningsea.sonytransfer.ptp.ContentItem
+import com.morningsea.sonytransfer.ptp.ExifHelper
+import com.morningsea.sonytransfer.ptp.PhotoExifInfo
+import com.morningsea.sonytransfer.ptp.PhotoType
+import com.morningsea.sonytransfer.ptp.SonyCameraClient
+import com.morningsea.sonytransfer.service.DownloadForegroundService
+import com.morningsea.sonytransfer.storage.AppPreferences
+import com.morningsea.sonytransfer.storage.AppSettings
+import com.morningsea.sonytransfer.storage.DownloadHistoryStore
+import com.morningsea.sonytransfer.storage.MediaSaver
+import com.morningsea.sonytransfer.storage.PendingQueueStore
+import com.morningsea.sonytransfer.storage.SavedCamera
+import com.morningsea.sonytransfer.storage.SavedCameraStore
+import com.morningsea.sonytransfer.storage.ThemeMode
+import com.morningsea.sonytransfer.transfer.GalleryFilter
+import com.morningsea.sonytransfer.transfer.GalleryOrganizer
+import com.morningsea.sonytransfer.transfer.SpeedEtaTracker
+import com.morningsea.sonytransfer.transfer.formatTransferSpeed
+import com.morningsea.sonytransfer.wifi.CameraWifiManager
+import com.morningsea.sonytransfer.wifi.NearbyWifiStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -19,389 +39,1407 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "CameraVM"
 
-enum class ConnectionState {
-    DISCONNECTED, DISCOVERING, CONNECTING, READY, ERROR
+/** Stalled stream timeout: triggers automatic recovery if 0 bytes arrive for 12 seconds */
+private const val STALL_WATCHDOG_MS = 12_000L
+private const val MAX_AUTO_RETRIES = 3
+private const val MAX_PREVIEW_CACHE_BYTES = 250L * 1024L * 1024L
+
+enum class AppRoute { CONNECT, QR_SCANNER, GALLERY, PHOTO_VIEWER, SETTINGS }
+
+enum class ConnectionState { DISCONNECTED, CONNECTING_WIFI, CONNECTING_PTP, READY, ERROR }
+
+enum class TransferStatus {
+    QUEUED,
+    DOWNLOADING,
+    RECONNECTING,
+    COMPLETED,
+    FAILED,
+    PAUSED,
+    SKIPPED
 }
 
-data class UiState(
-    val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
-    val cameraIp: String = "",
+data class TransferTask(
+    val item: ContentItem,
+    val status: TransferStatus = TransferStatus.QUEUED,
+    val bytesTransferred: Long = 0L,
+    val totalBytes: Long = item.fileSize,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long? = null,
     val errorMessage: String? = null,
-    val statusMessage: String = "Ready to connect",
-    val contents: List<ContentItem> = emptyList(),
-    val selectedIndices: Set<Int> = emptySet(),
-    val totalCount: Int = 0,
-    val isDownloading: Boolean = false,
-    val downloadProgress: Float = 0f,
-    val downloadCurrent: Int = 0,
-    val downloadTotal: Int = 0,
-    val downloadedCount: Int = 0
+    val savedUri: String? = null
+) {
+    val progress: Float
+        get() = when {
+            status == TransferStatus.COMPLETED -> 1f
+            totalBytes <= 0L -> 0f
+            else -> (bytesTransferred.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+data class PreviewState(
+    val isLoading: Boolean = false,
+    val bitmap: Bitmap? = null,
+    val exif: PhotoExifInfo? = null,
+    val error: String? = null
 )
 
+data class UiState(
+    val route: AppRoute = AppRoute.CONNECT,
+    val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
+    val activeCamera: SavedCamera? = null,
+    val cameraModelName: String = "",
+    val cameraIp: String = "",
+    val statusMessage: String = "",
+    val errorMessage: String? = null,
+    val nearbyWifi: NearbyWifiStatus = NearbyWifiStatus(),
+    val manualDisconnectPausedAuto: Boolean = false,
+    val showSystemWifiHint: Boolean = false,
+
+    // Gallery & selection
+    val contents: List<ContentItem> = emptyList(),
+    val activeFilter: GalleryFilter = GalleryFilter.ALL,
+    val selectedFingerprints: Set<String> = emptySet(),
+    val downloadedFingerprints: Set<String> = emptySet(),
+    val localUriByFingerprint: Map<String, String> = emptyMap(),
+    val pendingResumeItems: List<ContentItem> = emptyList(),
+
+    // Full-screen photo viewer
+    val viewerIndex: Int = 0,
+
+    // Per-file transfer queue
+    val transferTasks: List<TransferTask> = emptyList(),
+    val isTransferring: Boolean = false,
+    val isTransferSheetVisible: Boolean = false,
+    val stopAfterCurrentRequested: Boolean = false,
+    val reconnectAttempt: Int = 0,
+    val showCancelConfirmDialog: Boolean = false,
+    val overallSpeedBytesPerSec: Long = 0L,
+    val overallEtaSeconds: Long? = null,
+
+    // Settings & cache
+    val cacheSizeBytes: Long = 0L,
+    val snackbarMessage: String? = null
+)
+
+/**
+ * Central state holder orchestrating camera Wi-Fi discovery/connection, PTP/IP browsing,
+ * dual-layer deduplication, full-res preview + EXIF loading, and resilient foreground transfers.
+ */
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _uiState = MutableStateFlow(UiState())
+    private val appContext get() = getApplication<Application>()
+
+    val preferences = AppPreferences(application)
+    val savedCameraStore = SavedCameraStore(application)
+    private val historyStore = DownloadHistoryStore(application)
+    private val pendingQueueStore = PendingQueueStore(application)
+    private val wifiManager = CameraWifiManager(application)
+    val cameraClient = SonyCameraClient()
+
+    val settings: StateFlow<AppSettings> = preferences.settings
+    val savedCameras: StateFlow<List<SavedCamera>> = savedCameraStore.cameras
+
+    private val _uiState = MutableStateFlow(
+        UiState(statusMessage = application.getString(R.string.status_ready))
+    )
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
-    val cameraClient = SonyCameraClient()
-    private var downloadJob: Job? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    // ── Caches & Concurrency Controls ────────────────────────────────────
 
-    private fun getConnectivityManager(): ConnectivityManager {
-        return getApplication<Application>()
-            .getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val thumbCacheDir = File(application.cacheDir, "thumbnails").apply { mkdirs() }
+    private val previewCacheDir = File(application.cacheDir, "previews").apply { mkdirs() }
+    private val thumbSemaphore = Semaphore(2)
+    private val memoryThumbCache = LruCache<String, Bitmap>(120)
+    private val memoryPreviewCache = LruCache<String, PreviewState>(6)
+
+    private var nearbyScanJob: Job? = null
+    private var connectJob: Job? = null
+    private var transferJob: Job? = null
+
+    private val userCancelledImmediately = AtomicBoolean(false)
+    private val stopAfterCurrentFlag = AtomicBoolean(false)
+    private val autoConnectTriggeredThisVisit = AtomicBoolean(false)
+
+    init {
+        refreshCacheSize()
     }
 
-    // ── WiFi Network Binding (3-tier fallback) ───────────────────────
+    // ── Navigation ───────────────────────────────────────────────────────
 
-    private fun tryBindExistingWifi(): Boolean {
-        val cm = getConnectivityManager()
-        try {
-            for (network in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(network) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                    val bound = cm.bindProcessToNetwork(network)
-                    Log.i(TAG, "Tier 1: bindProcessToNetwork returned: $bound")
-                    if (bound) {
-                        cameraClient.bindToNetwork(network)
-                        return true
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Tier 1 failed: ${e.message}")
-        }
-        return false
+    fun openQrScanner() {
+        stopNearbyCameraScan()
+        _uiState.update { it.copy(route = AppRoute.QR_SCANNER) }
     }
 
-    private suspend fun tryRegisterCallback(): Boolean {
-        val cm = getConnectivityManager()
-        return suspendCancellableCoroutine { cont ->
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    val bound = cm.bindProcessToNetwork(network)
-                    Log.i(TAG, "Tier 2: bindProcessToNetwork returned: $bound")
-                    cameraClient.bindToNetwork(network)
-                    networkCallback = this
-                    if (bound && cont.isActive) cont.resumeWith(Result.success(true))
-                }
-
-                override fun onLost(network: Network) {
-                    cm.bindProcessToNetwork(null)
-                    _uiState.update {
-                        it.copy(
-                            connectionState = ConnectionState.DISCONNECTED,
-                            statusMessage = "WiFi disconnected"
-                        )
-                    }
-                }
-            }
-            try {
-                cm.registerNetworkCallback(request, callback)
-            } catch (e: Exception) {
-                Log.w(TAG, "Tier 2 registerNetworkCallback failed: ${e.message}")
-                if (cont.isActive) cont.resumeWith(Result.success(false))
-                return@suspendCancellableCoroutine
-            }
-
-            viewModelScope.launch {
-                delay(5000)
-                if (cont.isActive) {
-                    try { cm.unregisterNetworkCallback(callback) } catch (_: Exception) {}
-                    cont.resumeWith(Result.success(false))
-                }
-            }
-        }
+    fun openSettings() {
+        refreshCacheSize()
+        _uiState.update { it.copy(route = AppRoute.SETTINGS) }
     }
 
-    // ── Connection Flow ──────────────────────────────────────────────
-
-    fun connect() {
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    connectionState = ConnectionState.DISCOVERING,
-                    statusMessage = "Binding to WiFi…",
-                    errorMessage = null,
-                    contents = emptyList(),
-                    selectedIndices = emptySet()
-                )
-            }
-
-            // === WiFi Binding (3 tiers) ===
-            var wifiBound = tryBindExistingWifi()
-            if (!wifiBound) {
-                _uiState.update { it.copy(statusMessage = "Waiting for WiFi callback…") }
-                wifiBound = tryRegisterCallback()
-            }
-            if (!wifiBound) {
-                Log.w(TAG, "Tier 3: Skipping WiFi binding, trying raw connection")
-                _uiState.update { it.copy(statusMessage = "Skipped WiFi binding, trying direct…") }
-            }
-
-            // === Get Camera IP from DHCP gateway ===
-            val ctx = getApplication<Application>()
-            val gatewayIp = cameraClient.getGatewayIp(ctx)
-            val cameraIp = gatewayIp ?: "192.168.122.1"
-
-            _uiState.update {
-                it.copy(
-                    cameraIp = cameraIp,
-                    connectionState = ConnectionState.CONNECTING,
-                    statusMessage = "Connecting to $cameraIp:15740 (PTP/IP)…"
-                )
-            }
-
-            // === Connect via PTP/IP ===
-            val connectResult = cameraClient.connectToCamera(cameraIp)
-            if (connectResult.isFailure) {
-                val errorDetail = connectResult.exceptionOrNull()?.let { e ->
-                    "${e.javaClass.simpleName}: ${e.message}"
-                } ?: "Unknown error"
-                _uiState.update {
-                    it.copy(
-                        connectionState = ConnectionState.ERROR,
-                        errorMessage = buildString {
-                            append("Failed to connect to camera at $cameraIp:15740\n\n")
-                            append("Error: $errorDetail\n\n")
-                            if (!wifiBound) {
-                                append("⚠ WiFi binding failed.\n")
-                                append("→ Turn OFF mobile data, then retry.\n\n")
-                            }
-                            append("Steps:\n")
-                            append("1. Camera: Playback → MENU → Network → Send to Smartphone\n")
-                            append("2. Select a photo → camera shows QR code\n")
-                            append("3. Phone: Connect to camera WiFi\n")
-                            append("4. Turn off mobile data\n")
-                            append("5. Tap Retry")
-                        },
-                        statusMessage = "Connection failed"
-                    )
-                }
-                return@launch
-            }
-
-            val modelName = connectResult.getOrDefault("Sony Camera")
-
-            // === List Photos ===
-            _uiState.update {
-                it.copy(
-                    statusMessage = "Connected to $modelName, listing photos…"
-                )
-            }
-
-            val listResult = cameraClient.getPhotoList()
-            if (listResult.isFailure) {
-                _uiState.update {
-                    it.copy(
-                        connectionState = ConnectionState.ERROR,
-                        errorMessage = "Failed to list photos:\n${listResult.exceptionOrNull()?.message}",
-                        statusMessage = "List failed"
-                    )
-                }
-                cameraClient.disconnect()
-                return@launch
-            }
-
-            val contents = listResult.getOrDefault(emptyList())
-            if (contents.isEmpty()) {
-                _uiState.update {
-                    it.copy(
-                        connectionState = ConnectionState.ERROR,
-                        errorMessage = "No photos found on camera.\n\nMake sure there are JPEG photos on the SD card.",
-                        statusMessage = "No photos"
-                    )
-                }
-                cameraClient.disconnect()
-                return@launch
-            }
-
-            _uiState.update {
-                it.copy(
-                    connectionState = ConnectionState.READY,
-                    contents = contents,
-                    totalCount = contents.size,
-                    statusMessage = "${contents.size} photos on $modelName"
-                )
-            }
-        }
-    }
-
-    // ── Selection ────────────────────────────────────────────────────
-
-    fun toggleSelection(index: Int) {
-        _uiState.update { state ->
-            val new = state.selectedIndices.toMutableSet()
-            if (index in new) new.remove(index) else new.add(index)
-            state.copy(selectedIndices = new)
-        }
-    }
-
-    fun selectAll() {
-        _uiState.update { it.copy(selectedIndices = it.contents.indices.toSet()) }
-    }
-
-    fun deselectAll() {
-        _uiState.update { it.copy(selectedIndices = emptySet()) }
-    }
-
-    // ── Download ─────────────────────────────────────────────────────
-
-    fun downloadSelected() {
+    fun navigateBack(): Boolean {
         val state = _uiState.value
-        val items = state.selectedIndices.sorted().mapNotNull { idx ->
-            state.contents.getOrNull(idx)
-        }
-        if (items.isEmpty()) return
-
-        downloadJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isDownloading = true,
-                    downloadCurrent = 0,
-                    downloadTotal = items.size,
-                    downloadedCount = 0,
-                    downloadProgress = 0f
-                )
+        return when (state.route) {
+            AppRoute.PHOTO_VIEWER -> {
+                _uiState.update { it.copy(route = AppRoute.GALLERY) }
+                true
             }
-
-            var ok = 0
-            for ((i, item) in items.withIndex()) {
-                if (!isActive) break
-
-                _uiState.update {
-                    it.copy(downloadCurrent = i + 1, downloadProgress = 0f)
-                }
-
-                val totalSize = cameraClient.getObjectSize(item.handle)
-                val filename = item.filename.ifEmpty { "IMG_${item.handle}" }
-                val (safeName, mediaType) = when (item.photoType) {
-                    PhotoType.JPEG -> if ('.' in filename) filename to MediaSaver.MediaType.IMAGE
-                                     else "$filename.JPG" to MediaSaver.MediaType.IMAGE
-                    PhotoType.RAW -> if (filename.contains(".arw", true)) filename to MediaSaver.MediaType.IMAGE
-                                     else "$filename.ARW" to MediaSaver.MediaType.IMAGE
-                    PhotoType.VIDEO -> if ('.' in filename) filename to MediaSaver.MediaType.VIDEO
-                                       else "$filename.MP4" to MediaSaver.MediaType.VIDEO
-                    PhotoType.OTHER -> filename to MediaSaver.MediaType.IMAGE
-                }
-
-                // Use streaming for large files (> 20MB) to avoid OOM
-                val useStreaming = totalSize > 20L * 1024 * 1024
-                Log.i("CameraVM", "Downloading ${item.filename} size=$totalSize streaming=$useStreaming")
-
-                val success = if (useStreaming) {
-                    val streamResult = MediaSaver.openOutputStream(getApplication(), safeName, mediaType)
-                    if (streamResult.isFailure) {
-                        Log.w("CameraVM", "Failed to open stream: ${streamResult.exceptionOrNull()?.message}")
-                        false
-                    } else {
-                        val streamHandle = streamResult.getOrThrow()
-                        val dlResult = cameraClient.downloadPhotoToStream(
-                            item.handle, totalSize, streamHandle.stream
-                        ) { read, total ->
-                            if (total > 0) {
-                                _uiState.update { it.copy(downloadProgress = read.toFloat() / total) }
-                            }
-                        }
-                        try { streamHandle.stream.close() } catch (_: Exception) {}
-                        if (dlResult.isSuccess) {
-                            MediaSaver.finalizePendingUri(getApplication(), streamHandle.uri)
-                            true
-                        } else {
-                            // Clean up failed MediaStore entry
-                            if (streamHandle.uri.startsWith("content://")) {
-                                try {
-                                    getApplication<Application>().contentResolver.delete(
-                                        android.net.Uri.parse(streamHandle.uri), null, null
-                                    )
-                                } catch (_: Exception) {}
-                            }
-                            Log.w("CameraVM", "Stream download failed: ${dlResult.exceptionOrNull()?.message}")
-                            _uiState.update {
-                                it.copy(statusMessage = "❌ ${dlResult.exceptionOrNull()?.message ?: "Download failed"}")
-                            }
-                            false
-                        }
-                    }
+            AppRoute.SETTINGS -> {
+                val target = if (state.connectionState == ConnectionState.READY) {
+                    AppRoute.GALLERY
                 } else {
-                    // In-memory download for small files
-                    val result = cameraClient.downloadPhoto(item.handle) { read, total ->
-                        val t = if (total > 0) total else totalSize
-                        if (t > 0) {
-                            _uiState.update { it.copy(downloadProgress = read.toFloat() / t) }
-                        }
-                    }
-                    if (result.isSuccess) {
-                        MediaSaver.saveFile(getApplication(), result.getOrThrow(), safeName, mediaType).isSuccess
-                    } else false
+                    AppRoute.CONNECT
                 }
-
-                if (success) {
-                    ok++
-                    _uiState.update { it.copy(downloadedCount = ok) }
+                _uiState.update { it.copy(route = target) }
+                if (target == AppRoute.CONNECT) startNearbyCameraScan()
+                true
+            }
+            AppRoute.QR_SCANNER -> {
+                _uiState.update { it.copy(route = AppRoute.CONNECT) }
+                startNearbyCameraScan()
+                true
+            }
+            AppRoute.GALLERY -> {
+                if (state.selectedFingerprints.isNotEmpty()) {
+                    clearSelection()
+                    true
+                } else if (state.isTransferring) {
+                    // Minimize instead of accidentally disconnecting during transfer
+                    _uiState.update { it.copy(isTransferSheetVisible = false) }
+                    true
+                } else {
+                    false
                 }
             }
-
-            _uiState.update {
-                it.copy(
-                    isDownloading = false,
-                    statusMessage = "✅ Downloaded $ok / ${items.size} photos to DCIM/SonyTransfer",
-                    selectedIndices = emptySet()
-                )
-            }
+            AppRoute.CONNECT -> false
         }
     }
 
-    fun cancelDownload() {
-        downloadJob?.cancel()
+    fun openPhotoViewer(indexInFilteredList: Int) {
         _uiState.update {
             it.copy(
-                isDownloading = false,
-                statusMessage = "Download cancelled (${it.downloadedCount} saved)"
+                route = AppRoute.PHOTO_VIEWER,
+                viewerIndex = indexInFilteredList.coerceAtLeast(0)
             )
         }
     }
 
-    // ── Thumbnail Loading (for UI) ──────────────────────────────────
-
-    // Thread-safe thumbnail cache (multiple produceState coroutines access concurrently)
-    private val _thumbnailCache = java.util.concurrent.ConcurrentHashMap<Long, ByteArray>()
-
-    suspend fun loadThumbnail(handle: Long): ByteArray? {
-        _thumbnailCache[handle]?.let { return it }
-        val result = cameraClient.getThumbnail(handle)
-        if (result.isSuccess) {
-            val thumb = result.getOrThrow()
-            _thumbnailCache[handle] = thumb
-            return thumb
-        }
-        return null
+    fun dismissSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
     }
 
-    // ── Disconnect ───────────────────────────────────────────────────
+    // ── Foreground Nearby Camera Detection & Auto-Connect ────────────────
 
-    fun disconnect() {
-        cameraClient.disconnect()
-        _thumbnailCache.clear()
-        val cm = getConnectivityManager()
-        cm.bindProcessToNetwork(null)
-        networkCallback?.let {
-            try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {}
+    fun startNearbyCameraScan() {
+        if (nearbyScanJob?.isActive == true) return
+        nearbyScanJob = viewModelScope.launch {
+            var tick = 0
+            while (isActive) {
+                val state = _uiState.value
+                if (state.route != AppRoute.CONNECT ||
+                    state.connectionState == ConnectionState.CONNECTING_WIFI ||
+                    state.connectionState == ConnectionState.CONNECTING_PTP ||
+                    state.connectionState == ConnectionState.READY
+                ) {
+                    delay(1500)
+                    continue
+                }
+
+                val cameras = savedCameras.value
+                val status = withContext(Dispatchers.IO) {
+                    // Actively trigger Wi-Fi scan every ~24s to stay well within Android scan limits
+                    wifiManager.scanNearbySavedCameras(cameras, triggerActiveScan = (tick % 4 == 0))
+                }
+                tick++
+
+                _uiState.update {
+                    it.copy(
+                        nearbyWifi = status,
+                        showSystemWifiHint = status.isCurrentWifiSonyCamera &&
+                            it.connectionState == ConnectionState.DISCONNECTED
+                    )
+                }
+
+                // Auto-connect if enabled, not manually disconnected, and a saved camera is nearby
+                if (settings.value.autoConnectCamera &&
+                    !state.manualDisconnectPausedAuto &&
+                    !autoConnectTriggeredThisVisit.get() &&
+                    cameras.isNotEmpty()
+                ) {
+                    val target = cameras.firstOrNull { it.ssid == status.connectedCameraSsid }
+                        ?: cameras.firstOrNull { it.ssid in status.detectedCameraSsids }
+                    if (target != null) {
+                        autoConnectTriggeredThisVisit.set(true)
+                        connectToSavedCamera(target)
+                    }
+                }
+
+                delay(6_000L)
+            }
         }
-        networkCallback = null
-        _uiState.update { UiState() }
+    }
+
+    fun stopNearbyCameraScan() {
+        nearbyScanJob?.cancel()
+        nearbyScanJob = null
+    }
+
+    // ── Saved Camera Management ──────────────────────────────────────────
+
+    fun saveCameraAndConnect(
+        ssid: String,
+        password: String,
+        modelName: String? = null,
+        macAddress: String? = null
+    ) {
+        val saved = savedCameraStore.saveOrUpdate(ssid, password, modelName, macAddress)
+        _uiState.update {
+            it.copy(
+                route = AppRoute.CONNECT,
+                manualDisconnectPausedAuto = false,
+                snackbarMessage = appContext.getString(R.string.qr_parsed_success, saved.displayTitle)
+            )
+        }
+        connectToSavedCamera(saved)
+    }
+
+    fun deleteSavedCamera(cameraId: String) {
+        savedCameraStore.delete(cameraId)
+    }
+
+    // ── Connection Flow (In-App Direct Wi-Fi + PTP/IP) ───────────────────
+
+    fun connectToSavedCamera(camera: SavedCamera) {
+        connectJob?.cancel()
+        stopNearbyCameraScan()
+        connectJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    route = AppRoute.CONNECT,
+                    activeCamera = camera,
+                    connectionState = ConnectionState.CONNECTING_WIFI,
+                    statusMessage = appContext.getString(R.string.status_connecting_wifi, camera.ssid),
+                    errorMessage = null,
+                    manualDisconnectPausedAuto = false,
+                    showSystemWifiHint = false
+                )
+            }
+
+            val leaseResult = wifiManager.connectToSavedCamera(
+                camera = camera,
+                onNetworkLost = { handleUnexpectedWifiLost() }
+            )
+
+            if (leaseResult.isFailure) {
+                _uiState.update {
+                    it.copy(
+                        connectionState = ConnectionState.ERROR,
+                        errorMessage = appContext.getString(R.string.error_wifi_connect_failed, camera.ssid),
+                        statusMessage = appContext.getString(R.string.status_wifi_disconnected)
+                    )
+                }
+                return@launch
+            }
+
+            val lease = leaseResult.getOrThrow()
+            // Brief settle delay so camera DHCP / TCP stack finishes initializing after association
+            delay(500)
+            establishPtpAndLoadGallery(lease.network, camera)
+        }
+    }
+
+    /** Fallback flow when the user already joined camera Wi-Fi in Android system settings */
+    fun connectCurrentWifi() {
+        connectJob?.cancel()
+        stopNearbyCameraScan()
+        connectJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    route = AppRoute.CONNECT,
+                    connectionState = ConnectionState.CONNECTING_WIFI,
+                    statusMessage = appContext.getString(R.string.status_binding_wifi),
+                    errorMessage = null,
+                    manualDisconnectPausedAuto = false
+                )
+            }
+
+            val lease = wifiManager.bindCurrentWifi(
+                onNetworkLost = { handleUnexpectedWifiLost() }
+            )
+            val matchedCamera = savedCameras.value.firstOrNull { it.ssid == lease.ssid }
+            establishPtpAndLoadGallery(lease.network, matchedCamera)
+        }
+    }
+
+    private suspend fun establishPtpAndLoadGallery(
+        network: android.net.Network?,
+        savedCamera: SavedCamera?
+    ) {
+        val cameraIp = cameraClient.getGatewayIp(appContext, network) ?: "192.168.122.1"
+        _uiState.update {
+            it.copy(
+                cameraIp = cameraIp,
+                connectionState = ConnectionState.CONNECTING_PTP,
+                statusMessage = appContext.getString(R.string.status_connecting_ptp, cameraIp)
+            )
+        }
+
+        // Retry PTP handshake once after short delay (some Sony bodies open port 15740 ~1s after Wi-Fi join)
+        var connectResult = cameraClient.connectToCamera(cameraIp)
+        if (connectResult.isFailure) {
+            delay(1200)
+            connectResult = cameraClient.connectToCamera(cameraIp)
+        }
+
+        if (connectResult.isFailure) {
+            val detail = connectResult.exceptionOrNull()?.let {
+                "${it.javaClass.simpleName}: ${it.message}"
+            } ?: "Unknown error"
+            wifiManager.releaseWifi()
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.ERROR,
+                    errorMessage = appContext.getString(R.string.error_ptp_connect_failed, cameraIp, detail),
+                    statusMessage = appContext.getString(R.string.status_ready)
+                )
+            }
+            return
+        }
+
+        val modelName = connectResult.getOrDefault("Sony Camera")
+        if (savedCamera != null) {
+            savedCameraStore.markConnected(savedCamera.ssid, modelName)
+        }
+
+        _uiState.update {
+            it.copy(
+                cameraModelName = modelName,
+                statusMessage = appContext.getString(R.string.status_listing_photos, modelName)
+            )
+        }
+
+        val listResult = cameraClient.getPhotoList()
+        if (listResult.isFailure) {
+            cameraClient.disconnect()
+            wifiManager.releaseWifi()
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.ERROR,
+                    errorMessage = appContext.getString(
+                        R.string.error_list_failed,
+                        listResult.exceptionOrNull()?.message.orEmpty()
+                    )
+                )
+            }
+            return
+        }
+
+        val items = listResult.getOrDefault(emptyList())
+        if (items.isEmpty()) {
+            cameraClient.disconnect()
+            wifiManager.releaseWifi()
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.ERROR,
+                    errorMessage = appContext.getString(R.string.error_no_photos)
+                )
+            }
+            return
+        }
+
+        // Dual-layer deduplication scan
+        _uiState.update {
+            it.copy(statusMessage = appContext.getString(R.string.status_scanning_local))
+        }
+        val dedup = withContext(Dispatchers.IO) {
+            val scan = MediaSaver.scanExistingFiles(appContext, settings.value)
+            historyStore.matchDownloaded(items, scan.entries, scan.succeeded)
+        }
+
+        // Check if previous session left unfinished transfers
+        val savedPendingFps = withContext(Dispatchers.IO) {
+            pendingQueueStore.loadPendingFingerprints()
+        }.toSet()
+        val resumable = items.filter {
+            it.fingerprint in savedPendingFps && it.fingerprint !in dedup.downloadedFingerprints
+        }
+
+        _uiState.update {
+            it.copy(
+                route = AppRoute.GALLERY,
+                connectionState = ConnectionState.READY,
+                activeCamera = savedCamera,
+                cameraModelName = modelName,
+                contents = items,
+                selectedFingerprints = emptySet(),
+                downloadedFingerprints = dedup.downloadedFingerprints,
+                localUriByFingerprint = dedup.localUriByFingerprint,
+                pendingResumeItems = resumable,
+                statusMessage = appContext.getString(R.string.status_connected_summary, items.size, modelName)
+            )
+        }
+    }
+
+    fun refreshGallery() {
+        if (_uiState.value.connectionState != ConnectionState.READY || _uiState.value.isTransferring) return
+        viewModelScope.launch {
+            val listResult = cameraClient.getPhotoList()
+            if (listResult.isSuccess) {
+                val items = listResult.getOrDefault(emptyList())
+                val dedup = withContext(Dispatchers.IO) {
+                    val scan = MediaSaver.scanExistingFiles(appContext, settings.value)
+                    historyStore.matchDownloaded(items, scan.entries, scan.succeeded)
+                }
+                _uiState.update { state ->
+                    val validFps = items.map { it.fingerprint }.toSet()
+                    state.copy(
+                        contents = items,
+                        selectedFingerprints = state.selectedFingerprints.intersect(validFps),
+                        downloadedFingerprints = dedup.downloadedFingerprints,
+                        localUriByFingerprint = dedup.localUriByFingerprint,
+                        statusMessage = appContext.getString(
+                            R.string.status_connected_summary,
+                            items.size,
+                            state.cameraModelName
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleUnexpectedWifiLost() {
+        // If actively transferring, let the transfer loop's auto-reconnect recover gracefully!
+        if (_uiState.value.isTransferring) {
+            Log.w(TAG, "Wi-Fi lost during transfer — letting transfer auto-recovery handle it")
+            return
+        }
+        cameraClient.forceAbort()
+        _uiState.update {
+            it.copy(
+                route = AppRoute.CONNECT,
+                connectionState = ConnectionState.DISCONNECTED,
+                statusMessage = appContext.getString(R.string.status_wifi_disconnected)
+            )
+        }
+        startNearbyCameraScan()
+    }
+
+    /**
+     * Cleanly disconnects PTP/IP and releases camera Wi-Fi so the phone regains internet at once.
+     * Also enables a manual-disconnect guard so auto-connect does not immediately re-join.
+     */
+    fun disconnect(manualByUser: Boolean = true) {
+        connectJob?.cancel()
+        if (_uiState.value.isTransferring) {
+            stopTransferImmediately()
+        }
+        cameraClient.disconnect()
+        val releasedAppWifi = wifiManager.releaseWifi()
+        val stillOnSystemCameraWifi = !releasedAppWifi &&
+            (wifiManager.getCurrentWifiSsid()?.startsWith("DIRECT-", ignoreCase = true) == true)
+
+        autoConnectTriggeredThisVisit.set(false)
+        _uiState.update { state ->
+            UiState(
+                route = AppRoute.CONNECT,
+                connectionState = ConnectionState.DISCONNECTED,
+                statusMessage = if (releasedAppWifi) {
+                    appContext.getString(R.string.status_wifi_released)
+                } else {
+                    appContext.getString(R.string.status_ready)
+                },
+                manualDisconnectPausedAuto = manualByUser,
+                showSystemWifiHint = stillOnSystemCameraWifi,
+                cacheSizeBytes = state.cacheSizeBytes,
+                snackbarMessage = if (releasedAppWifi) {
+                    appContext.getString(R.string.status_wifi_released)
+                } else null
+            )
+        }
+        startNearbyCameraScan()
+    }
+
+    // ── Filtering & Rich Selection Modes ─────────────────────────────────
+
+    fun setFilter(filter: GalleryFilter) {
+        _uiState.update { it.copy(activeFilter = filter) }
+    }
+
+    fun filteredContents(state: UiState = _uiState.value): List<ContentItem> =
+        GalleryOrganizer.filterItems(state.contents, state.activeFilter, state.downloadedFingerprints)
+
+    fun toggleSelection(item: ContentItem) {
+        _uiState.update { state ->
+            val next = state.selectedFingerprints.toMutableSet()
+            if (item.fingerprint in next) next.remove(item.fingerprint) else next.add(item.fingerprint)
+            state.copy(selectedFingerprints = next)
+        }
+    }
+
+    fun toggleDaySelection(dayItems: List<ContentItem>) {
+        _uiState.update { state ->
+            state.copy(
+                selectedFingerprints = GalleryOrganizer.toggleDaySelection(
+                    state.selectedFingerprints,
+                    dayItems,
+                    state.downloadedFingerprints
+                )
+            )
+        }
+    }
+
+    fun selectAllUndownloaded() {
+        _uiState.update { state ->
+            state.copy(
+                selectedFingerprints = GalleryOrganizer.selectUndownloaded(
+                    state.contents,
+                    state.downloadedFingerprints
+                )
+            )
+        }
+    }
+
+    fun selectAllVisible() {
+        _uiState.update { state ->
+            val visible = filteredContents(state)
+            state.copy(selectedFingerprints = visible.map { it.fingerprint }.toSet())
+        }
+    }
+
+    fun selectByType(type: PhotoType) {
+        _uiState.update { state ->
+            state.copy(selectedFingerprints = GalleryOrganizer.selectByType(state.contents, type))
+        }
+    }
+
+    fun invertVisibleSelection() {
+        _uiState.update { state ->
+            val visible = filteredContents(state)
+            state.copy(
+                selectedFingerprints = GalleryOrganizer.invertSelection(
+                    state.selectedFingerprints,
+                    visible
+                )
+            )
+        }
+    }
+
+    fun clearSelection() {
+        _uiState.update { it.copy(selectedFingerprints = emptySet()) }
+    }
+
+    fun dismissPendingResumeBanner() {
+        pendingQueueStore.clear()
+        _uiState.update { it.copy(pendingResumeItems = emptyList()) }
+    }
+
+    fun resumeLastSessionQueue() {
+        val items = _uiState.value.pendingResumeItems
+        if (items.isEmpty()) return
+        _uiState.update { it.copy(pendingResumeItems = emptyList()) }
+        enqueueAndStartTransfer(items)
+    }
+
+    // ── Thumbnails (Disk + Memory Cache, Bounded Concurrency) ────────────
+
+    suspend fun loadThumbnailBitmap(item: ContentItem): Bitmap? {
+        val cacheKey = hashKey(item.fingerprint)
+        memoryThumbCache.get(cacheKey)?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            val diskFile = File(thumbCacheDir, "$cacheKey.jpg")
+            if (diskFile.exists() && diskFile.length() > 0L) {
+                val bmp = decodeThumbBytes(diskFile.readBytes())
+                if (bmp != null) {
+                    memoryThumbCache.put(cacheKey, bmp)
+                    return@withContext bmp
+                }
+            }
+
+            // Videos rarely expose PTP thumbnails; still try once via semaphore
+            thumbSemaphore.withPermit {
+                val res = cameraClient.getThumbnail(item.handle)
+                if (res.isSuccess) {
+                    val bytes = res.getOrThrow()
+                    try {
+                        FileOutputStream(diskFile).use { it.write(bytes) }
+                    } catch (_: Exception) {}
+                    val bmp = decodeThumbBytes(bytes)
+                    if (bmp != null) memoryThumbCache.put(cacheKey, bmp)
+                    bmp
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    private fun decodeThumbBytes(bytes: ByteArray): Bitmap? {
+        return try {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            if (bmp.width > 420 || bmp.height > 420) {
+                val scale = 420f / maxOf(bmp.width, bmp.height)
+                val scaled = Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+                if (scaled != bmp) bmp.recycle()
+                scaled
+            } else bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // ── Full-Resolution Photo Preview & EXIF Extraction ──────────────────
+
+    suspend fun loadFullPreviewAndExif(item: ContentItem): PreviewState {
+        if (item.photoType == PhotoType.VIDEO) {
+            return PreviewState(isLoading = false, bitmap = loadThumbnailBitmap(item), exif = null)
+        }
+
+        val cacheKey = hashKey(item.fingerprint)
+        memoryPreviewCache.get(cacheKey)?.takeIf { it.bitmap != null }?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            val ext = if (item.photoType == PhotoType.RAW) "arw" else "jpg"
+            val diskFile = File(previewCacheDir, "$cacheKey.$ext")
+
+            if (!diskFile.exists() || diskFile.length() == 0L) {
+                trimPreviewCacheIfNeeded()
+                val dl = cameraClient.downloadPreviewToFile(item.handle, item.fileSize, diskFile)
+                if (dl.isFailure) {
+                    return@withContext PreviewState(
+                        isLoading = false,
+                        error = dl.exceptionOrNull()?.message
+                    )
+                }
+            }
+
+            val exif = ExifHelper.readExif(diskFile)
+            val orientation = exif?.orientation ?: androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+            val bmp = ExifHelper.decodePreviewBitmap(
+                file = diskFile,
+                photoType = item.photoType,
+                orientation = orientation,
+                maxEdgePx = 2560
+            )
+            val state = PreviewState(
+                isLoading = false,
+                bitmap = bmp,
+                exif = exif,
+                error = if (bmp == null) "Unable to decode preview" else null
+            )
+            if (bmp != null) {
+                memoryPreviewCache.put(cacheKey, state)
+            }
+            refreshCacheSize()
+            state
+        }
+    }
+
+    private fun trimPreviewCacheIfNeeded() {
+        try {
+            val files = previewCacheDir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() }
+                ?: return
+            var total = files.sumOf { it.length() }
+            for (file in files) {
+                if (total <= MAX_PREVIEW_CACHE_BYTES) break
+                val len = file.length()
+                if (file.delete()) total -= len
+            }
+        } catch (_: Exception) {}
+    }
+
+    // ── Transfer Queue, Foreground Keep-Alive, Anti-Mistouch & Recovery ──
+
+    fun startTransferSelected() {
+        val state = _uiState.value
+        val selected = state.contents.filter { it.fingerprint in state.selectedFingerprints }
+        if (selected.isEmpty()) return
+        _uiState.update { it.copy(selectedFingerprints = emptySet()) }
+        enqueueAndStartTransfer(selected)
+    }
+
+    fun startTransferSingle(item: ContentItem) {
+        enqueueAndStartTransfer(listOf(item))
+    }
+
+    private fun enqueueAndStartTransfer(items: List<ContentItem>) {
+        if (items.isEmpty()) return
+        val newTasks = items.map { TransferTask(item = it, status = TransferStatus.QUEUED) }
+
+        _uiState.update { state ->
+            val merged = if (state.isTransferring) {
+                val existingFps = state.transferTasks.map { it.item.fingerprint }.toSet()
+                state.transferTasks + newTasks.filterNot { it.item.fingerprint in existingFps }
+            } else {
+                newTasks
+            }
+            state.copy(
+                transferTasks = merged,
+                isTransferSheetVisible = true,
+                stopAfterCurrentRequested = false,
+                reconnectAttempt = 0
+            )
+        }
+
+        if (transferJob?.isActive != true) {
+            launchTransferLoop()
+        }
+    }
+
+    fun showTransferSheet() {
+        _uiState.update { it.copy(isTransferSheetVisible = true) }
+    }
+
+    fun minimizeTransferSheet() {
+        _uiState.update { it.copy(isTransferSheetVisible = false) }
+    }
+
+    fun clearFinishedQueue() {
+        if (_uiState.value.isTransferring) return
+        pendingQueueStore.clear()
+        _uiState.update {
+            it.copy(
+                transferTasks = emptyList(),
+                isTransferSheetVisible = false,
+                overallSpeedBytesPerSec = 0L,
+                overallEtaSeconds = null
+            )
+        }
+    }
+
+    fun removeQueuedTask(fingerprint: String) {
+        _uiState.update { state ->
+            val updated = state.transferTasks.filterNot {
+                it.item.fingerprint == fingerprint &&
+                    (it.status == TransferStatus.QUEUED || it.status == TransferStatus.PAUSED || it.status == TransferStatus.FAILED)
+            }
+            state.copy(transferTasks = updated)
+        }
+        persistUnfinishedTasks()
+    }
+
+    fun resumePausedOrFailedTasks(onlyFailed: Boolean = false) {
+        _uiState.update { state ->
+            val updated = state.transferTasks.map { task ->
+                val shouldReset = if (onlyFailed) {
+                    task.status == TransferStatus.FAILED
+                } else {
+                    task.status == TransferStatus.PAUSED || task.status == TransferStatus.FAILED
+                }
+                if (shouldReset) {
+                    task.copy(
+                        status = TransferStatus.QUEUED,
+                        bytesTransferred = 0L,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = null,
+                        errorMessage = null
+                    )
+                } else task
+            }
+            state.copy(
+                transferTasks = updated,
+                isTransferSheetVisible = true,
+                stopAfterCurrentRequested = false
+            )
+        }
+        if (transferJob?.isActive != true) {
+            launchTransferLoop()
+        }
+    }
+
+    // ── Anti-Mistouch Cancel Flow ────────────────────────────────────────
+
+    fun requestCancelTransfer() {
+        if (!_uiState.value.isTransferring) return
+        _uiState.update { it.copy(showCancelConfirmDialog = true) }
+    }
+
+    fun dismissCancelDialog() {
+        _uiState.update { it.copy(showCancelConfirmDialog = false) }
+    }
+
+    /** Gentle stop: lets current file finish cleanly without disrupting the PTP session */
+    fun stopAfterCurrentFile() {
+        stopAfterCurrentFlag.set(true)
+        _uiState.update {
+            it.copy(
+                showCancelConfirmDialog = false,
+                stopAfterCurrentRequested = true
+            )
+        }
+    }
+
+    /** Hard stop: aborts current file immediately, cleans partial output, preserves remaining queue */
+    fun stopTransferImmediately() {
+        userCancelledImmediately.set(true)
+        stopAfterCurrentFlag.set(true)
+        _uiState.update {
+            it.copy(
+                showCancelConfirmDialog = false,
+                stopAfterCurrentRequested = false
+            )
+        }
+        // Force-close blocked PTP socket so IO exits immediately rather than finishing a 2GB video
+        cameraClient.forceAbort()
+        transferJob?.cancel()
+
+        _uiState.update { state ->
+            val pausedTasks = state.transferTasks.map { task ->
+                if (task.status == TransferStatus.DOWNLOADING ||
+                    task.status == TransferStatus.RECONNECTING ||
+                    task.status == TransferStatus.QUEUED
+                ) {
+                    task.copy(
+                        status = TransferStatus.PAUSED,
+                        bytesTransferred = 0L,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = null
+                    )
+                } else task
+            }
+            state.copy(
+                transferTasks = pausedTasks,
+                isTransferring = false,
+                reconnectAttempt = 0,
+                overallSpeedBytesPerSec = 0L,
+                overallEtaSeconds = null
+            )
+        }
+        persistUnfinishedTasks()
+        DownloadForegroundService.stop(appContext, showCompletionNotice = false)
+
+        // Quietly restore a clean PTP session so the user can keep browsing or hit Resume in 1 tap
+        viewModelScope.launch {
+            delay(400)
+            val ip = _uiState.value.cameraIp.ifBlank { "192.168.122.1" }
+            if (_uiState.value.connectionState == ConnectionState.READY) {
+                cameraClient.connectToCamera(ip)
+            }
+        }
+    }
+
+    private fun launchTransferLoop() {
+        userCancelledImmediately.set(false)
+        stopAfterCurrentFlag.set(false)
+
+        transferJob = viewModelScope.launch {
+            _uiState.update { it.copy(isTransferring = true, reconnectAttempt = 0) }
+            persistUnfinishedTasks()
+
+            try {
+                while (isActive) {
+                    if (stopAfterCurrentFlag.get()) {
+                        markQueuedTasksPaused()
+                        break
+                    }
+
+                    val nextIndex = _uiState.value.transferTasks.indexOfFirst {
+                        it.status == TransferStatus.QUEUED
+                    }
+                    if (nextIndex == -1) break
+
+                    val task = _uiState.value.transferTasks[nextIndex]
+                    val succeeded = transferSingleWithRecovery(nextIndex, task)
+
+                    persistUnfinishedTasks()
+                    if (!succeeded && !cameraClient.isConnected && !userCancelledImmediately.get()) {
+                        // Camera connection could not be restored after retries -> pause remaining cleanly
+                        markQueuedTasksPaused()
+                        break
+                    }
+                }
+            } catch (_: CancellationException) {
+                markQueuedTasksPaused()
+            } finally {
+                val finalTasks = _uiState.value.transferTasks
+                val completedCount = finalTasks.count { it.status == TransferStatus.COMPLETED }
+                val totalCount = finalTasks.size
+                val anyPending = finalTasks.any {
+                    it.status == TransferStatus.PAUSED ||
+                        it.status == TransferStatus.FAILED ||
+                        it.status == TransferStatus.QUEUED
+                }
+
+                if (!anyPending) {
+                    pendingQueueStore.clear()
+                } else {
+                    persistUnfinishedTasks()
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isTransferring = false,
+                        stopAfterCurrentRequested = false,
+                        reconnectAttempt = 0,
+                        overallSpeedBytesPerSec = 0L,
+                        overallEtaSeconds = null
+                    )
+                }
+
+                DownloadForegroundService.stop(
+                    context = appContext,
+                    showCompletionNotice = !userCancelledImmediately.get() && completedCount > 0,
+                    savedCount = completedCount,
+                    totalCount = totalCount
+                )
+            }
+        }
+    }
+
+    private suspend fun transferSingleWithRecovery(taskIndex: Int, initialTask: TransferTask): Boolean {
+        var currentItem = initialTask.item
+        val currentSettings = settings.value
+
+        // Fast path: if this JPEG was already loaded in full-res preview cache, copy straight to gallery!
+        if (currentItem.photoType == PhotoType.JPEG) {
+            val cachedPreview = File(previewCacheDir, "${hashKey(currentItem.fingerprint)}.jpg")
+            if (cachedPreview.exists() && cachedPreview.length() > 0L &&
+                (currentItem.fileSize <= 0L || cachedPreview.length() == currentItem.fileSize)
+            ) {
+                updateTaskAt(taskIndex) {
+                    it.copy(status = TransferStatus.DOWNLOADING, totalBytes = cachedPreview.length())
+                }
+                val copyRes = withContext(Dispatchers.IO) {
+                    MediaSaver.copyCachedFileToDestination(
+                        context = appContext,
+                        settings = currentSettings,
+                        cachedFile = cachedPreview,
+                        filename = currentItem.safeFilename,
+                        type = MediaSaver.MediaType.IMAGE,
+                        captureDate = currentItem.captureDate
+                    )
+                }
+                if (copyRes.isSuccess) {
+                    markTaskCompleted(taskIndex, currentItem, copyRes.getOrThrow(), cachedPreview.length())
+                    return true
+                }
+            }
+        }
+
+        var attempt = 0
+        while (attempt <= MAX_AUTO_RETRIES) {
+            if (userCancelledImmediately.get()) return false
+
+            val totalSize = currentItem.fileSize.takeIf { it > 0L }
+                ?: cameraClient.getObjectSize(currentItem.handle)
+            val mediaType = if (currentItem.photoType == PhotoType.VIDEO) {
+                MediaSaver.MediaType.VIDEO
+            } else {
+                MediaSaver.MediaType.IMAGE
+            }
+
+            updateTaskAt(taskIndex) {
+                it.copy(
+                    item = currentItem,
+                    status = TransferStatus.DOWNLOADING,
+                    bytesTransferred = 0L,
+                    totalBytes = totalSize,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = null,
+                    errorMessage = null
+                )
+            }
+
+            val streamOpen = withContext(Dispatchers.IO) {
+                MediaSaver.openOutputStream(
+                    context = appContext,
+                    settings = currentSettings,
+                    filename = currentItem.safeFilename,
+                    type = mediaType,
+                    captureDate = currentItem.captureDate
+                )
+            }
+            if (streamOpen.isFailure) {
+                val err = streamOpen.exceptionOrNull()?.message ?: "Storage write error"
+                updateTaskAt(taskIndex) {
+                    it.copy(status = TransferStatus.FAILED, errorMessage = err)
+                }
+                return false
+            }
+
+            val streamHandle = streamOpen.getOrThrow()
+            val tracker = SpeedEtaTracker().also { it.reset() }
+            val lastProgressMs = AtomicLong(System.currentTimeMillis())
+            val stalledFlag = AtomicBoolean(false)
+
+            // 12-second stall watchdog: prevents permanent hang if Wi-Fi silently drops
+            val watchdogJob = viewModelScope.launch(Dispatchers.Default) {
+                while (isActive) {
+                    delay(2_000L)
+                    if (System.currentTimeMillis() - lastProgressMs.get() > STALL_WATCHDOG_MS) {
+                        stalledFlag.set(true)
+                        Log.w(TAG, "Transfer stalled > ${STALL_WATCHDOG_MS}ms on ${currentItem.filename}, aborting socket")
+                        cameraClient.forceAbort()
+                        break
+                    }
+                }
+            }
+
+            var lastNotifMs = 0L
+            val dlResult = try {
+                cameraClient.downloadPhotoToStream(
+                    handle = currentItem.handle,
+                    totalSize = totalSize,
+                    outputStream = streamHandle.stream
+                ) { read, expected ->
+                    lastProgressMs.set(System.currentTimeMillis())
+                    val now = System.currentTimeMillis()
+                    val metrics = tracker.update(read, expected, now)
+                    if (metrics != null) {
+                        val (speed, fileEta) = metrics
+                        updateTaskProgressAndOverall(taskIndex, read, expected, speed, fileEta)
+
+                        if (now - lastNotifMs >= 700L) {
+                            lastNotifMs = now
+                            pushTransferNotification(taskIndex, currentItem, read, expected, speed, fileEta)
+                        }
+                    }
+                }
+            } finally {
+                watchdogJob.cancel()
+            }
+
+            if (dlResult.isSuccess && !userCancelledImmediately.get() && !stalledFlag.get()) {
+                withContext(Dispatchers.IO) {
+                    MediaSaver.finalizeStream(appContext, streamHandle)
+                }
+                markTaskCompleted(taskIndex, currentItem, streamHandle.uri, totalSize)
+                return true
+            }
+
+            // Always wipe partial output so corrupted files never remain in the gallery
+            withContext(Dispatchers.IO) {
+                MediaSaver.cleanupFailedStream(appContext, streamHandle)
+            }
+
+            if (userCancelledImmediately.get()) return false
+
+            // Automatic tiered reconnection on network hiccup / stall
+            attempt++
+            if (attempt > MAX_AUTO_RETRIES) {
+                val reason = if (stalledFlag.get()) {
+                    "Connection stalled"
+                } else {
+                    dlResult.exceptionOrNull()?.message ?: "Transfer interrupted"
+                }
+                updateTaskAt(taskIndex) {
+                    it.copy(
+                        status = TransferStatus.FAILED,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = null,
+                        errorMessage = reason
+                    )
+                }
+                return false
+            }
+
+            val recoveredItem = attemptAutoReconnectAndRelocate(taskIndex, currentItem, attempt)
+            if (recoveredItem != null) {
+                currentItem = recoveredItem
+            } else {
+                // Keep retrying until MAX_AUTO_RETRIES exhausted
+                continue
+            }
+        }
+        return false
+    }
+
+    /**
+     * Tiered auto-recovery after a Wi-Fi hiccup or stall:
+     * 1. Exponential backoff (2s -> 4s -> 6s)
+     * 2. Re-binds or re-requests saved camera Wi-Fi if lost
+     * 3. Rebuilds clean PTP/IP session
+     * 4. Re-matches active & queued objects by stable fingerprint in case handles changed
+     */
+    private suspend fun attemptAutoReconnectAndRelocate(
+        taskIndex: Int,
+        targetItem: ContentItem,
+        attempt: Int
+    ): ContentItem? {
+        _uiState.update { it.copy(reconnectAttempt = attempt) }
+        updateTaskAt(taskIndex) {
+            it.copy(
+                status = TransferStatus.RECONNECTING,
+                speedBytesPerSec = 0L,
+                etaSeconds = null
+            )
+        }
+        DownloadForegroundService.updateProgress(
+            context = appContext,
+            title = appContext.getString(R.string.notif_transfer_reconnecting, attempt),
+            subtitle = targetItem.safeFilename,
+            progressPct = -1
+        )
+
+        delay(attempt * 2_000L)
+        if (userCancelledImmediately.get()) return null
+
+        cameraClient.forceAbort()
+
+        // Ensure Wi-Fi network is still bound (re-request saved camera Wi-Fi if needed)
+        val savedCam = _uiState.value.activeCamera
+        val network = if (wifiManager.currentLease?.network != null) {
+            wifiManager.currentLease?.network
+        } else if (savedCam != null) {
+            wifiManager.connectToSavedCamera(savedCam, timeoutMs = 15_000L).getOrNull()?.network
+        } else {
+            wifiManager.bindCurrentWifi().network
+        }
+
+        val ip = cameraClient.getGatewayIp(appContext, network)
+            ?: _uiState.value.cameraIp.ifBlank { "192.168.122.1" }
+
+        val ptpRes = cameraClient.connectToCamera(ip)
+        if (ptpRes.isFailure) return null
+
+        // Refresh object handles and re-map remaining queue items by stable fingerprint
+        val freshItems = cameraClient.getPhotoList().getOrNull() ?: return targetItem
+        val byFingerprint = freshItems.associateBy { it.fingerprint }
+        val byLegacy = freshItems.associateBy { it.legacyFingerprint }
+
+        _uiState.update { state ->
+            val remappedTasks = state.transferTasks.map { t ->
+                val fresh = byFingerprint[t.item.fingerprint] ?: byLegacy[t.item.legacyFingerprint]
+                if (fresh != null) t.copy(item = fresh) else t
+            }
+            state.copy(
+                contents = freshItems,
+                transferTasks = remappedTasks,
+                reconnectAttempt = 0
+            )
+        }
+
+        return byFingerprint[targetItem.fingerprint]
+            ?: byLegacy[targetItem.legacyFingerprint]
+            ?: targetItem
+    }
+
+    private fun updateTaskProgressAndOverall(
+        taskIndex: Int,
+        read: Long,
+        expected: Long,
+        speed: Long,
+        fileEta: Long?
+    ) {
+        _uiState.update { state ->
+            val list = state.transferTasks.toMutableList()
+            if (taskIndex !in list.indices) return@update state
+            list[taskIndex] = list[taskIndex].copy(
+                bytesTransferred = read,
+                totalBytes = expected,
+                speedBytesPerSec = speed,
+                etaSeconds = fileEta
+            )
+
+            val remainingAllBytes = list.sumOf { task ->
+                when (task.status) {
+                    TransferStatus.DOWNLOADING -> (task.totalBytes - task.bytesTransferred).coerceAtLeast(0L)
+                    TransferStatus.QUEUED -> task.totalBytes.coerceAtLeast(0L)
+                    else -> 0L
+                }
+            }
+            val overallEta = SpeedEtaTracker.estimateEtaSeconds(remainingAllBytes, speed)
+            state.copy(
+                transferTasks = list,
+                overallSpeedBytesPerSec = speed,
+                overallEtaSeconds = overallEta
+            )
+        }
+    }
+
+    private fun pushTransferNotification(
+        taskIndex: Int,
+        item: ContentItem,
+        read: Long,
+        expected: Long,
+        speed: Long,
+        eta: Long?
+    ) {
+        val total = _uiState.value.transferTasks.size
+        val pct = if (expected > 0L) ((read * 100L) / expected).toInt().coerceIn(0, 100) else -1
+        val etaStr = formatEtaText(eta)
+        DownloadForegroundService.updateProgress(
+            context = appContext,
+            title = appContext.getString(R.string.notif_transfer_title, taskIndex + 1, total, item.safeFilename),
+            subtitle = "${formatTransferSpeed(speed)} · $etaStr",
+            progressPct = pct
+        )
+    }
+
+    private fun markTaskCompleted(taskIndex: Int, item: ContentItem, savedUri: String, finalBytes: Long) {
+        historyStore.recordDownload(item, savedUri)
+        _uiState.update { state ->
+            val list = state.transferTasks.toMutableList()
+            if (taskIndex in list.indices) {
+                list[taskIndex] = list[taskIndex].copy(
+                    status = TransferStatus.COMPLETED,
+                    bytesTransferred = finalBytes,
+                    totalBytes = finalBytes,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 0L,
+                    savedUri = savedUri
+                )
+            }
+            state.copy(
+                transferTasks = list,
+                downloadedFingerprints = state.downloadedFingerprints + item.fingerprint,
+                localUriByFingerprint = state.localUriByFingerprint + (item.fingerprint to savedUri)
+            )
+        }
+    }
+
+    private fun markQueuedTasksPaused() {
+        _uiState.update { state ->
+            val updated = state.transferTasks.map { task ->
+                if (task.status == TransferStatus.QUEUED || task.status == TransferStatus.RECONNECTING) {
+                    task.copy(status = TransferStatus.PAUSED, speedBytesPerSec = 0L, etaSeconds = null)
+                } else task
+            }
+            state.copy(transferTasks = updated)
+        }
+    }
+
+    private fun persistUnfinishedTasks() {
+        val unfinished = _uiState.value.transferTasks
+            .filter {
+                it.status == TransferStatus.QUEUED ||
+                    it.status == TransferStatus.DOWNLOADING ||
+                    it.status == TransferStatus.RECONNECTING ||
+                    it.status == TransferStatus.PAUSED ||
+                    it.status == TransferStatus.FAILED
+            }
+            .map { it.item.fingerprint }
+        pendingQueueStore.savePendingFingerprints(unfinished)
+    }
+
+    private fun updateTaskAt(index: Int, transform: (TransferTask) -> TransferTask) {
+        _uiState.update { state ->
+            val list = state.transferTasks.toMutableList()
+            if (index !in list.indices) return@update state
+            list[index] = transform(list[index])
+            state.copy(transferTasks = list)
+        }
+    }
+
+    // ── Settings Actions ─────────────────────────────────────────────────
+
+    fun setMediaStorePath(path: String) {
+        preferences.setMediaStorePath(path)
+        rescanDeduplication()
+    }
+
+    fun setSafFolder(uriString: String, displayName: String) {
+        preferences.setSafFolder(uriString, displayName)
+        rescanDeduplication()
+    }
+
+    fun setOrganizeByDate(enabled: Boolean) {
+        preferences.setOrganizeByDate(enabled)
+    }
+
+    fun setAutoConnectCamera(enabled: Boolean) {
+        preferences.setAutoConnectCamera(enabled)
+        if (enabled) {
+            _uiState.update { it.copy(manualDisconnectPausedAuto = false) }
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        preferences.setThemeMode(mode)
+    }
+
+    fun setUseDynamicColor(enabled: Boolean) {
+        preferences.setUseDynamicColor(enabled)
+    }
+
+    fun setLanguage(tag: String) {
+        preferences.setLanguageTag(tag)
+        val locales = if (tag.isBlank()) {
+            LocaleListCompat.getEmptyLocaleList()
+        } else {
+            LocaleListCompat.forLanguageTags(tag)
+        }
+        AppCompatDelegate.setApplicationLocales(locales)
+    }
+
+    fun clearCaches() {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryThumbCache.evictAll()
+            memoryPreviewCache.evictAll()
+            thumbCacheDir.listFiles()?.forEach { it.delete() }
+            previewCacheDir.listFiles()?.forEach { it.delete() }
+            refreshCacheSize()
+            _uiState.update {
+                it.copy(snackbarMessage = appContext.getString(R.string.settings_cache_cleared))
+            }
+        }
+    }
+
+    fun refreshCacheSize() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val size = directorySize(thumbCacheDir) + directorySize(previewCacheDir)
+            _uiState.update { it.copy(cacheSizeBytes = size) }
+        }
+    }
+
+    private fun rescanDeduplication() {
+        val items = _uiState.value.contents
+        if (items.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val scan = MediaSaver.scanExistingFiles(appContext, settings.value)
+            val dedup = historyStore.matchDownloaded(items, scan.entries, scan.succeeded)
+            _uiState.update {
+                it.copy(
+                    downloadedFingerprints = dedup.downloadedFingerprints,
+                    localUriByFingerprint = dedup.localUriByFingerprint
+                )
+            }
+        }
+    }
+
+    fun formatEtaText(etaSeconds: Long?): String {
+        if (etaSeconds == null) return appContext.getString(R.string.transfer_eta_calculating)
+        val hours = etaSeconds / 3600
+        val mins = (etaSeconds % 3600) / 60
+        val secs = etaSeconds % 60
+        return when {
+            hours > 0 -> appContext.getString(R.string.transfer_eta_hours, hours.toInt(), mins.toInt())
+            mins > 0 -> appContext.getString(R.string.transfer_eta_minutes, mins.toInt(), secs.toInt())
+            else -> appContext.getString(R.string.transfer_eta_seconds, secs.toInt())
+        }
+    }
+
+    private fun directorySize(dir: File): Long =
+        dir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+
+    private fun hashKey(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+        return digest.take(12).joinToString("") { "%02x".format(it) }
     }
 
     override fun onCleared() {
-        disconnect()
+        stopNearbyCameraScan()
+        if (_uiState.value.isTransferring) {
+            DownloadForegroundService.stop(appContext, showCompletionNotice = false)
+        }
+        cameraClient.disconnect()
+        wifiManager.releaseWifi()
         super.onCleared()
     }
 }

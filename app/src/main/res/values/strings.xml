@@ -1,4 +1,225 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">SonyTransfer</string>
+
+    <!-- Common -->
+    <string name="action_back">Back</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_save">Save</string>
+    <string name="action_done">Done</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_refresh">Refresh</string>
+
+    <!-- Connect Screen -->
+    <string name="connect_hero_title">Sony Photo Transfer</string>
+    <string name="connect_hero_subtitle">Fast, reliable Wi-Fi photo &amp; video transfer for Sony cameras</string>
+    <string name="connect_scan_qr">Scan Camera QR</string>
+    <string name="connect_manual_wifi">Connect Current Wi-Fi</string>
+    <string name="connect_add_camera">Add Camera</string>
+    <string name="connect_saved_cameras">Saved Cameras</string>
+    <string name="connect_button">Connect</string>
+    <string name="connect_nearby_ready">Camera Wi-Fi detected nearby</string>
+    <string name="connect_already_wifi">Connected to this camera Wi-Fi</string>
+    <string name="connect_searching">Scanning for saved camera Wi-Fi…</string>
+    <string name="connect_auto_connect_on">Auto-connect enabled</string>
+    <string name="connect_auto_connect_paused">Auto-connect paused after manual disconnect</string>
+    <string name="connect_guide_title">First-time setup</string>
+    <string name="connect_guide_step_1">On camera: MENU → Network → Send to Smartphone</string>
+    <string name="connect_guide_step_2">Show the QR code on the camera screen</string>
+    <string name="connect_guide_step_3">Tap \"Scan Camera QR\" once — credentials are saved for future one-tap or auto connect</string>
+    <string name="connect_guide_step_4">Disconnecting automatically releases camera Wi-Fi so your phone regains internet</string>
+    <string name="connect_camera_wifi_still_active">Your phone is still connected to camera Wi-Fi (no internet) from system settings.</string>
+    <string name="connect_open_wifi_settings">Open Wi-Fi Settings</string>
+
+    <!-- Connection States -->
+    <string name="status_ready">Ready to connect</string>
+    <string name="status_connecting_wifi">Connecting to %1$s…</string>
+    <string name="status_binding_wifi">Binding to camera Wi-Fi…</string>
+    <string name="status_connecting_ptp">Connecting to camera (%1$s:15740)…</string>
+    <string name="status_listing_photos">Connected to %1$s, reading media list…</string>
+    <string name="status_scanning_local">Checking already downloaded files…</string>
+    <string name="status_connected_summary">%1$d items · %2$s</string>
+    <string name="status_wifi_disconnected">Camera Wi-Fi disconnected</string>
+    <string name="status_wifi_released">Disconnected &amp; released camera Wi-Fi</string>
+    <string name="error_wifi_connect_failed">Could not connect to camera Wi-Fi \"%1$s\". Make sure the camera\'s Send to Smartphone screen is open and retry.</string>
+    <string name="error_ptp_connect_failed">Could not connect to camera at %1$s:15740.\n\nDetails: %2$s\n\nPlease verify:\n1. Camera is in \"Send to Smartphone\" mode\n2. Phone is connected to camera Wi-Fi\n3. Try disabling mobile data if Wi-Fi binding failed</string>
+    <string name="error_list_failed">Failed to list camera media: %1$s</string>
+    <string name="error_no_photos">No photos or videos found on the camera SD card.</string>
+
+    <!-- QR Scanner Screen -->
+    <string name="qr_title">Add Sony Camera</string>
+    <string name="qr_subtitle">Point at the QR code on your camera screen</string>
+    <string name="qr_tab_scan">Scan QR</string>
+    <string name="qr_tab_manual">Manual Input</string>
+    <string name="qr_torch_toggle">Toggle Flashlight</string>
+    <string name="qr_permission_required">Camera permission is needed to scan your camera\'s QR code.</string>
+    <string name="qr_grant_permission">Grant Camera Permission</string>
+    <string name="qr_invalid_code">Not a recognized camera Wi-Fi QR code</string>
+    <string name="qr_parsed_success">Camera saved: %1$s</string>
+    <string name="qr_manual_ssid">Wi-Fi Name (SSID)</string>
+    <string name="qr_manual_ssid_hint">e.g. DIRECT-ab12:ZV-E10</string>
+    <string name="qr_manual_password">Wi-Fi Password</string>
+    <string name="qr_manual_model">Camera Name (optional)</string>
+    <string name="qr_manual_model_hint">e.g. ZV-E10</string>
+    <string name="qr_manual_tip">Tip: On Sony cameras showing a QR code, press the Delete (trash) button to view text SSID &amp; password.</string>
+    <string name="qr_save_and_connect">Save &amp; Connect</string>
+
+    <!-- Gallery Screen -->
+    <string name="filter_all">All (%1$d)</string>
+    <string name="filter_undownloaded">New (%1$d)</string>
+    <string name="filter_jpg">JPG (%1$d)</string>
+    <string name="filter_raw">RAW (%1$d)</string>
+    <string name="filter_video">Video (%1$d)</string>
+    <string name="date_today">Today</string>
+    <string name="date_yesterday">Yesterday</string>
+    <string name="date_unknown">Unknown Date</string>
+    <string name="date_group_count">%1$d items</string>
+    <string name="date_group_downloaded">%1$d saved</string>
+    <string name="select_day">Select day</string>
+    <string name="deselect_day">Deselect</string>
+    <string name="badge_downloaded">Saved</string>
+    <string name="selection_summary">%1$d selected · %2$s</string>
+    <string name="selection_none">Tap photo to preview, long-press to select</string>
+    <string name="action_select_menu">Select</string>
+    <string name="action_select_undownloaded">Select all undownloaded</string>
+    <string name="action_select_all_visible">Select all visible</string>
+    <string name="action_select_jpg">Select JPG only</string>
+    <string name="action_select_raw">Select RAW only</string>
+    <string name="action_select_video">Select Videos only</string>
+    <string name="action_invert_selection">Invert selection</string>
+    <string name="action_clear_selection">Clear selection</string>
+    <string name="action_transfer">Transfer (%1$d)</string>
+    <string name="empty_filter_result">No items match this filter</string>
+    <string name="pending_resume_banner">%1$d unfinished transfers from last session</string>
+    <string name="pending_resume_action">Resume</string>
+    <string name="pending_dismiss_action">Dismiss</string>
+
+    <!-- Photo Viewer & EXIF -->
+    <string name="viewer_loading_full">Loading original image…</string>
+    <string name="viewer_loading_raw">Extracting RAW preview &amp; EXIF…</string>
+    <string name="viewer_load_failed">Failed to load full preview</string>
+    <string name="viewer_video_notice">Video preview is skipped over Wi-Fi to save bandwidth. Download to watch smoothly.</string>
+    <string name="viewer_open_local_video">Play Downloaded Video</string>
+    <string name="viewer_download_this">Download</string>
+    <string name="viewer_already_saved">Saved on phone</string>
+    <string name="viewer_exif_title">Photo Info &amp; EXIF</string>
+    <string name="exif_loading">Reading EXIF metadata…</string>
+    <string name="exif_unavailable">No shooting EXIF metadata available</string>
+    <string name="exif_camera">Camera</string>
+    <string name="exif_lens">Lens</string>
+    <string name="exif_aperture">Aperture</string>
+    <string name="exif_shutter">Shutter</string>
+    <string name="exif_iso">ISO</string>
+    <string name="exif_focal_length">Focal Length</string>
+    <string name="exif_exposure_bias">Exposure Bias</string>
+    <string name="exif_white_balance">White Balance</string>
+    <string name="exif_metering">Metering</string>
+    <string name="exif_flash">Flash</string>
+    <string name="exif_dimensions">Dimensions</string>
+    <string name="exif_file_size">File Size</string>
+    <string name="exif_capture_time">Captured</string>
+    <string name="exif_filename">Filename</string>
+
+    <!-- Transfer Queue & Recovery -->
+    <string name="transfer_title_active">Transferring (%1$d/%2$d)</string>
+    <string name="transfer_title_reconnecting">Reconnecting (%1$d/%2$d)…</string>
+    <string name="transfer_title_paused">Transfer Paused</string>
+    <string name="transfer_title_done">Transfer Complete</string>
+    <string name="transfer_summary_speed">Speed: %1$s</string>
+    <string name="transfer_summary_eta">ETA: %1$s</string>
+    <string name="transfer_eta_calculating">Calculating…</string>
+    <string name="transfer_eta_seconds">%1$ds left</string>
+    <string name="transfer_eta_minutes">%1$dm %2$ds left</string>
+    <string name="transfer_eta_hours">%1$dh %2$dm left</string>
+    <string name="transfer_status_queued">Queued</string>
+    <string name="transfer_status_downloading">Downloading</string>
+    <string name="transfer_status_reconnecting">Network hiccup — reconnecting…</string>
+    <string name="transfer_status_completed">Saved</string>
+    <string name="transfer_status_failed">Failed</string>
+    <string name="transfer_status_paused">Paused</string>
+    <string name="transfer_status_skipped">Skipped (already saved)</string>
+    <string name="transfer_stop_after_current_hint">Will pause after current file finishes…</string>
+    <string name="transfer_resume_remaining">Resume Remaining (%1$d)</string>
+    <string name="transfer_retry_failed">Retry Failed (%1$d)</string>
+    <string name="transfer_clear_done">Clear</string>
+    <string name="transfer_minimize">Minimize</string>
+    <string name="transfer_mini_bar">%1$d/%2$d · %3$s · %4$s</string>
+    <string name="transfer_mini_paused">Paused · %1$d remaining</string>
+    <string name="transfer_mini_done">Saved %1$d/%2$d files</string>
+
+    <!-- Anti-mistouch Cancel Dialog -->
+    <string name="cancel_dialog_title">Stop transfer?</string>
+    <string name="cancel_dialog_body_progress">Currently transferring %1$s (%2$d%%). Completed files are already saved, and remaining items stay in the queue for one-tap resume.</string>
+    <string name="cancel_dialog_body_simple">Completed files stay saved, and remaining items will stay in the queue so you can resume anytime.</string>
+    <string name="cancel_dialog_keep_going">Keep Transferring</string>
+    <string name="cancel_dialog_stop_after_current">Stop After Current File</string>
+    <string name="cancel_dialog_stop_now">Stop Immediately</string>
+
+    <!-- Foreground Service Notification -->
+    <string name="notif_channel_transfer_name">Photo &amp; Video Transfers</string>
+    <string name="notif_channel_transfer_desc">Shows live transfer speed and remaining time while downloading from your Sony camera</string>
+    <string name="notif_transfer_title">Transferring %1$d/%2$d: %3$s</string>
+    <string name="notif_transfer_reconnecting">Connection hiccup — reconnecting (%1$d/3)…</string>
+    <string name="notif_transfer_done_title">Transfer complete</string>
+    <string name="notif_transfer_done_body">Saved %1$d of %2$d files</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_section_connection">Camera &amp; Connection</string>
+    <string name="settings_auto_connect_title">Auto-connect saved camera</string>
+    <string name="settings_auto_connect_desc">Automatically initiate Wi-Fi connection when a saved camera hotspot is detected on the home screen</string>
+    <string name="settings_saved_cameras_title">Saved Cameras (%1$d)</string>
+    <string name="settings_saved_cameras_empty">No saved cameras yet</string>
+    <string name="settings_section_storage">Storage &amp; Deduplication</string>
+    <string name="settings_storage_location_title">Download Location</string>
+    <string name="settings_storage_preset_dcim">DCIM/SonyTransfer (Default)</string>
+    <string name="settings_storage_preset_pictures">Pictures/SonyTransfer</string>
+    <string name="settings_storage_preset_camera">DCIM/Camera</string>
+    <string name="settings_storage_custom_folder">Choose Custom Folder (SAF)…</string>
+    <string name="settings_storage_saf_label">Custom folder: %1$s</string>
+    <string name="settings_storage_saf_invalid">Custom folder unavailable — fallback to DCIM/SonyTransfer</string>
+    <string name="settings_organize_date_title">Subfolder by capture date</string>
+    <string name="settings_organize_date_desc">Save files inside YYYY-MM-DD subfolders under the selected download location</string>
+    <string name="settings_clear_cache_title">Clear thumbnail &amp; preview cache</string>
+    <string name="settings_clear_cache_desc">Current cache size: %1$s</string>
+    <string name="settings_cache_cleared">Cache cleared</string>
+    <string name="settings_section_appearance">Appearance &amp; Language</string>
+    <string name="settings_theme_title">Theme</string>
+    <string name="settings_theme_system">Follow System</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_dynamic_color_title">Material You Dynamic Color</string>
+    <string name="settings_dynamic_color_desc">Match app colors to your system wallpaper (Android 12+)</string>
+    <string name="settings_language_title">Language</string>
+    <string name="settings_language_system">Follow System</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_zh_cn">简体中文</string>
+    <string name="settings_language_zh_tw">繁體中文</string>
+    <string name="settings_language_ja">日本語</string>
+    <string name="settings_section_permissions">Permissions &amp; Background Keep-Alive</string>
+    <string name="perm_status_granted">Granted</string>
+    <string name="perm_status_request">Grant</string>
+    <string name="perm_status_open_settings">App Settings</string>
+    <string name="perm_wifi_location_title">Location &amp; Nearby Wi-Fi</string>
+    <string name="perm_wifi_location_desc">Required to detect saved camera hotspots nearby and read active Wi-Fi SSID</string>
+    <string name="perm_camera_title">Camera (QR Scanner)</string>
+    <string name="perm_camera_desc">Used to scan your Sony camera\'s Wi-Fi QR code</string>
+    <string name="perm_storage_title">Photos &amp; Videos Access</string>
+    <string name="perm_storage_desc">Required to scan already-downloaded files for deduplication</string>
+    <string name="perm_notifications_title">Transfer Notifications</string>
+    <string name="perm_notifications_desc">Displays live speed &amp; remaining time during background transfers</string>
+    <string name="perm_battery_title">Unrestricted Background Activity</string>
+    <string name="perm_battery_desc">Exempt from battery optimization so large videos keep downloading with screen off (triggers OEM dialog)</string>
+    <string name="perm_open_system_details">Open System App Permissions</string>
+    <string name="perm_banner_missing_title">Some permissions or background keep-alive are not enabled</string>
+    <string name="perm_banner_action">Configure</string>
+    <string name="settings_section_about">About</string>
+    <string name="settings_version_title">Version</string>
+    <string name="settings_protocol_title">Protocol</string>
+    <string name="settings_protocol_desc">Direct PTP/IP (ISO 15740, Port 15740) · Streaming Transfer</string>
 </resources>

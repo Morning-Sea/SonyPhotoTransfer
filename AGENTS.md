@@ -54,18 +54,29 @@
 - libptp（Java 库，直接复制源码集成，路径 `app/src/main/java/com/fimagena/libptp/`）
 - GitHub Actions CI 自动编译 APK
 
-### 3.2 关键文件
+### 3.2 关键文件（v2.0 模块化结构）
 
 | 文件 | 职责 |
 |------|------|
-| `SonyCameraClient.kt` | PTP/IP 连接、列目录、下载、缩略图 |
-| `CameraViewModel.kt` | UI 状态、Wi-Fi 绑定、下载队列 |
-| `MainActivity.kt` | Compose UI、网格、缩略图懒加载 |
-| `MediaSaver.kt` | 保存到 MediaStore（图片/视频） |
+| `ptp/SonyCameraClient.kt` | PTP/IP 连接、优先级调度、列目录、流式下载、预览下载、缩略图 |
+| `ptp/ExifHelper.kt` | JPEG & Sony `.ARW` EXIF 读取 + ARW 内嵌高清预览提取与方向旋转 |
+| `wifi/SonyQrParser.kt` | 索尼 `W01:` 与标准 `WIFI:` 二维码解析 |
+| `wifi/CameraWifiManager.kt` | `WifiNetworkSpecifier` 直连、附近热点探测、断开自动释放相机 Wi-Fi |
+| `storage/MediaSaver.kt` | MediaStore + SAF 统一流式保存、`DATE_TAKEN` 写入、失败清理与目标目录扫描 |
+| `storage/DownloadHistoryStore.kt` | 双层下载去重指纹库（文件名+大小+拍摄时间） |
+| `storage/SavedCameraStore.kt` | 已保存相机 Wi-Fi 凭证管理 |
+| `storage/PendingQueueStore.kt` | 未完成传输队列持久化（断连/重开后一键续传） |
+| `storage/AppPreferences.kt` | 设置项持久化（路径/日期子目录/自动连相机/主题/动态取色/语言） |
+| `service/DownloadForegroundService.kt` | 传输前台保活服务、通知栏实时速度/ETA、WakeLock + WifiLock |
+| `transfer/TransferMetrics.kt` | EWMA 速度/ETA 计算器、按日期分组与多选逻辑 |
+| `util/PermissionHelper.kt` | 权限快照与主动申请入口（含 OEM 忽略电池优化/完全后台行为弹窗） |
+| `CameraViewModel.kt` | 核心状态机、12s 断流看门狗、3 次自动重连、防误触取消与预览缓存复用 |
+| `MainActivity.kt` & `ui/` | Material You (M3) 全套页面（首页、扫码、分组相册、大图 EXIF 预览、传输队列、设置） |
 | `DataBuffer.java` | libptp 数据缓冲，**大文件流式下载关键改造点** |
-| `PtpIpSession.java` | libptp 会话层，**流式数据接收改造点** |
-| `PtpSession.java` | libptp 高层 API，新增 `getObjectToStream()` |
-| `PtpTransport.java` | 接口层，新增带 `OutputStream` 的 executeTransaction |
+| `PtpIpSession.java` | libptp 会话层，**流式接收 + 安全取消中断改造点** |
+| `TcpConnection.java` | libptp TCP 层，**8s 连接超时 + close() 强制关闭 Socket** |
+| `PtpSession.java` | libptp 高层 API，`getObjectToStream()` |
+| `PtpTransport.java` | 接口层，带 `OutputStream` 的 executeTransaction |
 
 ### 3.3 PTP/IP 连接流程
 ```

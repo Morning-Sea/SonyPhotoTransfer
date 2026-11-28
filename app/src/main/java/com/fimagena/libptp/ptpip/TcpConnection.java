@@ -91,7 +91,7 @@ public class TcpConnection {
             mSocket.setSoTimeout(0);
             mSocket.setKeepAlive(true);
             mSocket.setTcpNoDelay(true);
-            mSocket.connect(server);
+            mSocket.connect(server, 8000);
             mOut = mSocket.getOutputStream();
             mIn = mSocket.getInputStream();
             mLastActivityTimestamp = System.currentTimeMillis();
@@ -114,8 +114,9 @@ public class TcpConnection {
     public void close() {
         LOG.info("PTPIP: Closing TCP connection");
         mIsClosed = true;
-        try {mIn .close();} catch (Exception e) {}
-        try {mOut.close();} catch (Exception e) {}
+        try { if (mIn != null) mIn.close(); } catch (Exception e) {}
+        try { if (mOut != null) mOut.close(); } catch (Exception e) {}
+        try { if (mSocket != null) mSocket.close(); } catch (Exception e) {}
     }
 
     public long getLastActivityTimestamp() {return mLastActivityTimestamp;}

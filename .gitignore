@@ -9,3 +9,8 @@
 .cxx
 local.properties
 /app/build
+.env
+.env.*
+*.jks
+*.keystore
+keystore.properties
