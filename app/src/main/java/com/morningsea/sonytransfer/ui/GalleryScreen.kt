@@ -2,7 +2,15 @@ package com.morningsea.sonytransfer.ui
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,6 +23,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,8 +35,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -42,7 +53,6 @@ import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -79,6 +89,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.morningsea.sonytransfer.R
@@ -101,6 +112,8 @@ import java.util.Locale
 @Composable
 fun GalleryScreen(
     state: UiState,
+    gridState: LazyGridState = rememberLazyGridState(),
+    bottomBarPadding: Dp = 0.dp,
     loadThumbnail: suspend (ContentItem) -> Bitmap?,
     formatEta: (Long?) -> String,
     onFilterChange: (GalleryFilter) -> Unit,
@@ -117,7 +130,6 @@ fun GalleryScreen(
     onResumeLastSession: () -> Unit,
     onDismissPendingBanner: () -> Unit,
     onRefresh: () -> Unit,
-    onOpenSettings: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     val filteredItems = remember(state.contents, state.activeFilter, state.downloadedFingerprints) {
@@ -131,15 +143,26 @@ fun GalleryScreen(
     }
 
     val inSelectionMode = state.selectedFingerprints.isNotEmpty()
+    val hasMiniBar = state.transferTasks.isNotEmpty() && !state.isTransferSheetVisible
     val selectedSizeBytes = remember(state.contents, state.selectedFingerprints) {
         state.contents
             .filter { it.fingerprint in state.selectedFingerprints }
             .sumOf { it.fileSize.coerceAtLeast(0L) }
     }
+    val topBarContainer by animateColorAsState(
+        targetValue = if (inSelectionMode) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        animationSpec = tween(200),
+        label = "camera_gallery_topbar"
+    )
 
     var showSelectMenu by remember { mutableStateOf(false) }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -230,37 +253,39 @@ fun GalleryScreen(
                         IconButton(onClick = onRefresh) {
                             Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.action_refresh))
                         }
-                        IconButton(onClick = onOpenSettings) {
-                            Icon(Icons.Default.Settings, contentDescription = stringResource(R.string.action_settings))
-                        }
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = if (inSelectionMode) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surface
-                    }
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = topBarContainer)
             )
         },
         bottomBar = {
-            Column(modifier = Modifier.navigationBarsPadding()) {
-                // Minimized active/paused transfer floating strip
-                if (state.transferTasks.isNotEmpty() && !state.isTransferSheetVisible) {
+            Column(
+                modifier = if (inSelectionMode) {
+                    Modifier.navigationBarsPadding()
+                } else {
+                    Modifier.padding(bottom = bottomBarPadding)
+                }
+            ) {
+                AnimatedVisibility(visible = hasMiniBar) {
                     TransferMiniBar(
                         state = state,
                         formatEta = formatEta,
                         onClick = onOpenTransferSheet
                     )
                 }
-                GalleryBottomActionBar(
-                    selectedCount = state.selectedFingerprints.size,
-                    selectedSizeBytes = selectedSizeBytes,
-                    undownloadedCount = state.contents.count { it.fingerprint !in state.downloadedFingerprints },
-                    onSelectUndownloaded = onSelectUndownloaded,
-                    onStartTransfer = onStartTransfer
-                )
+                AnimatedVisibility(
+                    visible = inSelectionMode,
+                    enter = slideInVertically(initialOffsetY = { it }) + fadeIn(tween(180)),
+                    exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(150))
+                ) {
+                    GalleryBottomActionBar(
+                        selectedCount = state.selectedFingerprints.size,
+                        selectedSizeBytes = selectedSizeBytes,
+                        undownloadedCount = state.contents.count { it.fingerprint !in state.downloadedFingerprints },
+                        onSelectUndownloaded = onSelectUndownloaded,
+                        onStartTransfer = onStartTransfer
+                    )
+                }
             }
         }
     ) { innerPadding ->
@@ -330,8 +355,9 @@ fun GalleryScreen(
                 }
             } else {
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Adaptive(minSize = 112.dp),
-                    contentPadding = PaddingValues(start = 6.dp, end = 6.dp, bottom = 12.dp),
+                    contentPadding = PaddingValues(start = 6.dp, end = 6.dp, bottom = 14.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     dateSections.forEach { section ->
@@ -365,7 +391,10 @@ fun GalleryScreen(
                                 },
                                 onLongPress = { onToggleSelect(item) },
                                 onToggleCheckbox = { onToggleSelect(item) },
-                                onQuickPreview = { onOpenViewer(viewerIdx) }
+                                onQuickPreview = { onOpenViewer(viewerIdx) },
+                                modifier = Modifier.animateItem(
+                                    placementSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                                )
                             )
                         }
                     }
@@ -519,7 +548,8 @@ private fun PhotoGridTile(
     onTapBody: () -> Unit,
     onLongPress: () -> Unit,
     onToggleCheckbox: () -> Unit,
-    onQuickPreview: () -> Unit
+    onQuickPreview: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val thumb by produceState<Bitmap?>(initialValue = null, key1 = item.fingerprint) {
         value = loadThumbnail(item)
@@ -543,7 +573,7 @@ private fun PhotoGridTile(
     }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .aspectRatio(1f)
             .padding(insetPadding)
             .clip(shape)

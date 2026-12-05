@@ -7,6 +7,8 @@ import android.net.wifi.WifiManager
 import android.util.Log
 import com.fimagena.libptp.PtpConnection
 import com.fimagena.libptp.PtpDataType
+import com.fimagena.libptp.PtpExceptions
+import com.fimagena.libptp.PtpOperation
 import com.fimagena.libptp.PtpSession
 import com.fimagena.libptp.ptpip.PtpIpConnection
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +36,43 @@ private val PTP_GUID = shortArrayOf(
 )
 
 private const val FRIENDLY_NAME = "SonyTransfer"
+private const val MTP_PROP_SONY_THUMBNAIL_DATA = 0xD8B1L
+private const val MTP_PROP_OBJECT_SIZE = 0xDC04L
+private const val PTP_MAX_UINT32 = 0xFFFFFFFFL
+
+/**
+ * Unwraps an MTP AUINT8 array payload (`uint32 LE length` + bytes), with fallback for raw JPEG bytes.
+ */
+fun unwrapMtpUint8Array(raw: ByteArray): ByteArray? {
+    if (raw.size >= 4) {
+        val count = (raw[0].toLong() and 0xFFL) or
+            ((raw[1].toLong() and 0xFFL) shl 8) or
+            ((raw[2].toLong() and 0xFFL) shl 16) or
+            ((raw[3].toLong() and 0xFFL) shl 24)
+        if (count in 1L..(raw.size - 4L)) {
+            return raw.copyOfRange(4, (4 + count).toInt())
+        }
+    }
+    if (raw.size >= 2 &&
+        (raw[0].toInt() and 0xFF) == 0xFF &&
+        (raw[1].toInt() and 0xFF) == 0xD8
+    ) {
+        return raw
+    }
+    return null
+}
+
+/**
+ * Parses an MTP UINT64 little-endian property payload (8 bytes), e.g. `0xDC04 ObjectSize`.
+ */
+fun parseMtpUInt64(raw: ByteArray): Long? {
+    if (raw.size < 8) return null
+    var value = 0L
+    for (i in 0 until 8) {
+        value = value or ((raw[i].toLong() and 0xFFL) shl (i * 8))
+    }
+    return value.takeIf { it >= 0L }
+}
 
 // PTP / MTP Object Format Codes
 private const val FMT_ASSOCIATION = 0x3001  // Folder
@@ -125,6 +164,8 @@ class SonyCameraClient {
 
     @Volatile private var ptpConnection: PtpConnection? = null
     @Volatile private var ptpSession: PtpSession? = null
+    @Volatile private var supportsMtpObjectPropValue = false
+    @Volatile private var supportsSonyRotatedThumb = false
 
     /** Serializes PTP/IP transactions cleanly on coroutines */
     private val transactionMutex = Mutex()
@@ -187,7 +228,11 @@ class SonyCameraClient {
 
             val deviceInfo = connection.deviceInfo
             val modelName = deviceInfo?.mModel?.mString?.takeIf { it.isNotBlank() } ?: "Sony Camera"
-            Log.i(TAG, "PTP session opened: $modelName")
+            supportsMtpObjectPropValue = deviceInfo?.mOperationsSupported?.elements?.any {
+                it.mValue == PtpOperation.OPSCODE_MTP_GetObjectPropValue
+            } == true
+            supportsSonyRotatedThumb = supportsMtpObjectPropValue
+            Log.i(TAG, "PTP session opened: $modelName (sonyRotatedThumb=$supportsSonyRotatedThumb)")
             Result.success(modelName)
         } catch (e: Exception) {
             Log.e(TAG, "PTP connect failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -219,11 +264,12 @@ class SonyCameraClient {
                             if (fmtCode == FMT_ASSOCIATION) continue
 
                             val pType = classifyFormat(fmtCode, fname)
+                            val resolvedSize = resolveObjectSize(session, handle, info.mObjectCompressedSize.mValue)
                             allItems.add(
                                 ContentItem(
                                     handle = handle.mValue,
                                     filename = fname.ifEmpty { "IMG_${handle.mValue}" },
-                                    fileSize = info.mObjectCompressedSize.mValue,
+                                    fileSize = resolvedSize,
                                     imageWidth = info.mImagePixWidth.mValue.toInt(),
                                     imageHeight = info.mImagePixHeight.mValue.toInt(),
                                     thumbFormat = info.mThumbFormat.mValue,
@@ -261,6 +307,34 @@ class SonyCameraClient {
         transactionMutex.withLock {
             if (highPriorityCount.get() > 0) {
                 return@withLock Result.failure(Exception("Preempted by high-priority task"))
+            }
+            if (supportsSonyRotatedThumb) {
+                try {
+                    val raw = session.getObjectPropValue(
+                        PtpDataType.ObjectHandle(handle),
+                        MTP_PROP_SONY_THUMBNAIL_DATA
+                    )
+                    val jpeg = raw?.let(::unwrapMtpUint8Array)
+                    if (jpeg != null && jpeg.size >= 2 &&
+                        (jpeg[0].toInt() and 0xFF) == 0xFF &&
+                        (jpeg[1].toInt() and 0xFF) == 0xD8
+                    ) {
+                        Log.i(TAG, "Got Sony 0xD8B1 thumbnail for $handle: ${jpeg.size} bytes")
+                        return@withLock Result.success(jpeg)
+                    }
+                } catch (e: PtpExceptions.OperationFailed) {
+                    if (e.mResponseCode == PtpOperation.RSPCODE_OperationNotSupported) {
+                        supportsMtpObjectPropValue = false
+                        supportsSonyRotatedThumb = false
+                    } else if (e.mResponseCode == PtpOperation.RSPCODE_MTP_InvalidObjectPropCode ||
+                        e.mResponseCode == PtpOperation.RSPCODE_MTP_ObjectPropNotSupported
+                    ) {
+                        supportsSonyRotatedThumb = false
+                    }
+                    Log.d(TAG, "0xD8B1 thumbnail failed for $handle (${e.message}), falling back to GetThumb")
+                } catch (e: Exception) {
+                    Log.d(TAG, "0xD8B1 thumbnail error for $handle: ${e.message}")
+                }
             }
             try {
                 val thumb = session.getThumb(PtpDataType.ObjectHandle(handle))
@@ -352,36 +426,58 @@ class SonyCameraClient {
         val session = ptpSession ?: return@withContext 0L
         try {
             transactionMutex.withLock {
-                session.getObjectInfo(PtpDataType.ObjectHandle(handle)).mObjectCompressedSize.mValue
+                val objHandle = PtpDataType.ObjectHandle(handle)
+                val reported = session.getObjectInfo(objHandle).mObjectCompressedSize.mValue
+                resolveObjectSize(session, objHandle, reported)
             }
         } catch (_: Exception) {
             0L
         }
     }
 
+    private fun resolveObjectSize(
+        session: PtpSession,
+        handle: PtpDataType.ObjectHandle,
+        reportedSize: Long
+    ): Long {
+        if (reportedSize != PTP_MAX_UINT32 || !supportsMtpObjectPropValue) return reportedSize
+        return try {
+            val raw = session.getObjectPropValue(handle, MTP_PROP_OBJECT_SIZE)
+            raw?.let(::parseMtpUInt64)?.takeIf { it > 0L } ?: reportedSize
+        } catch (e: PtpExceptions.OperationFailed) {
+            if (e.mResponseCode == PtpOperation.RSPCODE_OperationNotSupported) {
+                supportsMtpObjectPropValue = false
+            }
+            Log.d(TAG, "0xDC04 ObjectSize failed for ${handle.mValue} (${e.message}), keeping $reportedSize")
+            reportedSize
+        } catch (e: Exception) {
+            Log.d(TAG, "0xDC04 ObjectSize error for ${handle.mValue}: ${e.message}")
+            reportedSize
+        }
+    }
+
     // ── Disconnect & Emergency Abort ─────────────────────────────────────
 
-    /** Graceful close (sends CloseSession when idle) */
+    /**
+     * Tears down the PTP/IP connection without blocking on CloseSession's synchronized
+     * transaction lock (prevents ANRs if a thumbnail/download transaction is still running).
+     * Always invoke from a background IO thread.
+     */
     fun disconnect() {
-        val session = ptpSession
-        val conn = ptpConnection
-        ptpSession = null
-        ptpConnection = null
-        try { session?.close() } catch (_: Exception) {}
-        try { conn?.close() } catch (_: Exception) {}
-        Log.i(TAG, "PTP disconnected cleanly")
+        forceAbort()
     }
 
     /**
      * Immediately tears down the TCP sockets without waiting for CloseSession.
-     * Used by the stall watchdog and "Stop Immediately" cancellation so a blocked
-     * read unblocks at once.
+     * Used by disconnect, stall watchdog, and "Stop Immediately" cancellation.
      */
     fun forceAbort() {
         val conn = ptpConnection
         ptpSession = null
         ptpConnection = null
+        supportsMtpObjectPropValue = false
+        supportsSonyRotatedThumb = false
         try { conn?.close() } catch (_: Exception) {}
-        Log.w(TAG, "PTP connection force-aborted")
+        Log.i(TAG, "PTP connection closed")
     }
 }

@@ -3,14 +3,14 @@ package com.morningsea.sonytransfer.ui
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,10 +29,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
@@ -47,7 +46,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -64,12 +62,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -81,19 +76,11 @@ import androidx.compose.ui.unit.sp
 import com.morningsea.sonytransfer.PreviewState
 import com.morningsea.sonytransfer.R
 import com.morningsea.sonytransfer.ptp.ContentItem
-import com.morningsea.sonytransfer.ptp.PhotoExifInfo
 import com.morningsea.sonytransfer.ptp.PhotoType
 import com.morningsea.sonytransfer.transfer.formatFileSize
-import java.text.DateFormat
-import java.util.Locale
 
 /**
- * Full-screen swipeable photo & EXIF viewer.
- *
- * - Smooth [HorizontalPager] swipe across photos/videos
- * - Double-tap & pinch-to-zoom without fighting pager swipe at 1x zoom
- * - Progressive preview (instant thumbnail -> full JPEG / extracted Sony ARW preview)
- * - Live bottom EXIF summary pill strip + expandable Material 3 EXIF details sheet
+ * Full-screen swipeable camera photo & EXIF viewer.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -105,6 +92,7 @@ fun PhotoViewerScreen(
     localUriByFingerprint: Map<String, String>,
     loadThumbnail: suspend (ContentItem) -> Bitmap?,
     loadFullPreview: suspend (ContentItem) -> PreviewState,
+    onPageChanged: (Int) -> Unit = {},
     onToggleSelect: (ContentItem) -> Unit,
     onDownloadSingle: (ContentItem) -> Unit,
     onBack: () -> Unit
@@ -116,24 +104,31 @@ fun PhotoViewerScreen(
 
     val safeStart = initialIndex.coerceIn(0, items.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeStart, pageCount = { items.size })
+    LaunchedEffect(pagerState.currentPage) {
+        onPageChanged(pagerState.currentPage)
+    }
     val currentItem = items[pagerState.currentPage]
     val isSelected = currentItem.fingerprint in selectedFingerprints
     val isDownloaded = currentItem.fingerprint in downloadedFingerprints
-    val localUri = localUriByFingerprint[currentItem.fingerprint]
 
+    var showChrome by remember { mutableStateOf(true) }
+    var dismissDragProgress by remember { mutableFloatStateOf(0f) }
     var showExifSheet by remember { mutableStateOf(false) }
     var currentPreviewState by remember(currentItem.fingerprint) {
         mutableStateOf(PreviewState(isLoading = currentItem.photoType != PhotoType.VIDEO))
     }
 
+    val backdropAlpha = (1f - dismissDragProgress * 0.72f).coerceIn(0.25f, 1f)
+    val overlayVisible = showChrome && dismissDragProgress < 0.05f
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(Color.Black.copy(alpha = backdropAlpha))
     ) {
         HorizontalPager(
             state = pagerState,
-            beyondViewportPageCount = 0,
+            beyondViewportPageCount = 1,
             modifier = Modifier.fillMaxSize()
         ) { page ->
             val pageItem = items[page]
@@ -159,168 +154,174 @@ fun PhotoViewerScreen(
                 preview = preview,
                 isDownloaded = pageItem.fingerprint in downloadedFingerprints,
                 localUri = localUriByFingerprint[pageItem.fingerprint],
+                onSingleTap = { showChrome = !showChrome },
+                onDismissDragProgress = { progress ->
+                    if (page == pagerState.currentPage) dismissDragProgress = progress
+                },
+                onDismiss = onBack,
                 onDownloadSingle = { onDownloadSingle(pageItem) }
             )
         }
 
         // Top translucent bar
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent))
-                )
-                .statusBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        AnimatedVisibility(
+            visible = overlayVisible,
+            enter = fadeIn() + slideInVertically { -it / 2 },
+            exit = fadeOut() + slideOutVertically { -it / 2 },
+            modifier = Modifier.align(Alignment.TopCenter)
         ) {
-            IconButton(onClick = onBack) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = stringResource(R.string.action_back),
-                    tint = Color.White
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = currentItem.filename,
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "${pagerState.currentPage + 1} / ${items.size} · ${formatFileSize(currentItem.fileSize)}",
-                    color = Color.White.copy(alpha = 0.75f),
-                    style = MaterialTheme.typography.labelMedium
-                )
-            }
-            IconButton(onClick = { onToggleSelect(currentItem) }) {
-                Icon(
-                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                    contentDescription = null,
-                    tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.White
-                )
-            }
-            IconButton(onClick = { showExifSheet = true }) {
-                Icon(
-                    Icons.Default.Info,
-                    contentDescription = stringResource(R.string.viewer_exif_title),
-                    tint = Color.White
-                )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent))
+                    )
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = stringResource(R.string.action_back),
+                        tint = Color.White
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = currentItem.filename,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${pagerState.currentPage + 1} / ${items.size} · ${formatFileSize(currentItem.fileSize)}",
+                        color = Color.White.copy(alpha = 0.75f),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                IconButton(onClick = { onToggleSelect(currentItem) }) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                        contentDescription = null,
+                        tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.White
+                    )
+                }
+                IconButton(onClick = { showExifSheet = true }) {
+                    Icon(
+                        Icons.Default.Info,
+                        contentDescription = stringResource(R.string.viewer_exif_title),
+                        tint = Color.White
+                    )
+                }
             }
         }
 
         // Bottom EXIF summary bar + Download action
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f)))
-                )
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 14.dp)
+        AnimatedVisibility(
+            visible = overlayVisible,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            // Compact clickable EXIF summary pills
-            Surface(
-                color = Color.White.copy(alpha = 0.14f),
-                shape = RoundedCornerShape(16.dp),
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { showExifSheet = true }
+                    .background(
+                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f)))
+                    )
+                    .navigationBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                // Compact clickable EXIF summary pills
+                Surface(
+                    color = Color.White.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showExifSheet = true }
                 ) {
-                    val pills = currentPreviewState.exif?.summaryPills().orEmpty()
-                    if (pills.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            pills.forEach { pill ->
-                                Surface(
-                                    color = Color.White.copy(alpha = 0.16f),
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text(
-                                        text = pill,
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        val pills = currentPreviewState.exif?.summaryPills().orEmpty()
+                        if (pills.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                pills.forEach { pill ->
+                                    Surface(
+                                        color = Color.White.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = pill,
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
                                 }
                             }
+                        } else {
+                            Text(
+                                text = when {
+                                    currentPreviewState.isLoading -> stringResource(R.string.exif_loading)
+                                    currentItem.imageWidth > 0 ->
+                                        "${currentItem.imageWidth} × ${currentItem.imageHeight} · ${currentItem.photoType.name}"
+                                    else -> stringResource(R.string.viewer_exif_title)
+                                },
+                                color = Color.White.copy(alpha = 0.85f),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
-                    } else {
-                        Text(
-                            text = when {
-                                currentPreviewState.isLoading -> stringResource(R.string.exif_loading)
-                                currentItem.imageWidth > 0 ->
-                                    "${currentItem.imageWidth} × ${currentItem.imageHeight} · ${currentItem.photoType.name}"
-                                else -> stringResource(R.string.viewer_exif_title)
-                            },
-                            color = Color.White.copy(alpha = 0.85f),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
+                        Icon(
+                            Icons.Default.Info,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.8f),
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    Icon(
-                        Icons.Default.Info,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.size(18.dp)
-                    )
                 }
-            }
 
-            Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(10.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (isDownloaded) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Spacer(Modifier.width(4.dp))
+
+                    if (isDownloaded) {
+                        FilledTonalButton(
+                            onClick = {},
+                            enabled = false,
+                            shape = RoundedCornerShape(14.dp)
                         ) {
-                            Icon(
-                                Icons.Default.CloudDone,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            Icon(Icons.Default.CloudDone, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.viewer_already_saved),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            Text(stringResource(R.string.badge_downloaded))
+                        }
+                    } else {
+                        Button(
+                            onClick = { onDownloadSingle(currentItem) },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Default.Download, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.viewer_download_this))
                         }
                     }
-                } else {
-                    Spacer(Modifier.width(4.dp))
-                }
-
-                Button(
-                    onClick = { onDownloadSingle(currentItem) },
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(Icons.Default.Download, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.viewer_download_this))
                 }
             }
         }
@@ -329,7 +330,11 @@ fun PhotoViewerScreen(
     if (showExifSheet) {
         ModalBottomSheet(onDismissRequest = { showExifSheet = false }) {
             ExifDetailsSheetContent(
-                item = currentItem,
+                filename = currentItem.filename,
+                fileSize = currentItem.fileSize,
+                imageWidth = currentItem.imageWidth,
+                imageHeight = currentItem.imageHeight,
+                captureDate = currentItem.captureDate,
                 exif = currentPreviewState.exif,
                 isLoading = currentPreviewState.isLoading
             )
@@ -344,12 +349,20 @@ private fun PhotoPageContent(
     preview: PreviewState,
     isDownloaded: Boolean,
     localUri: String?,
+    onSingleTap: () -> Unit,
+    onDismissDragProgress: (Float) -> Unit,
+    onDismiss: () -> Unit,
     onDownloadSingle: () -> Unit
 ) {
     val context = LocalContext.current
 
     if (item.photoType == PhotoType.VIDEO) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(onClick = onSingleTap),
+            contentAlignment = Alignment.Center
+        ) {
             if (thumbnail != null) {
                 Image(
                     bitmap = thumbnail.asImageBitmap(),
@@ -409,6 +422,12 @@ private fun PhotoPageContent(
                             Spacer(Modifier.width(6.dp))
                             Text(stringResource(R.string.viewer_open_local_video))
                         }
+                    } else if (isDownloaded) {
+                        FilledTonalButton(onClick = {}, enabled = false) {
+                            Icon(Icons.Default.CloudDone, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.badge_downloaded))
+                        }
                     } else {
                         Button(onClick = onDownloadSingle) {
                             Icon(Icons.Default.Download, null, modifier = Modifier.size(18.dp))
@@ -422,69 +441,16 @@ private fun PhotoPageContent(
         return
     }
 
-    var scale by remember(item.fingerprint) { mutableFloatStateOf(1f) }
-    var offset by remember(item.fingerprint) { mutableStateOf(Offset.Zero) }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(item.fingerprint) {
-                detectTapGestures(
-                    onDoubleTap = {
-                        if (scale > 1.1f) {
-                            scale = 1f
-                            offset = Offset.Zero
-                        } else {
-                            scale = 2.5f
-                        }
-                    }
-                )
-            }
-            .pointerInput(item.fingerprint) {
-                // Only consume pan when zoomed in so HorizontalPager stays silky at 1x zoom
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    do {
-                        val event = awaitPointerEvent()
-                        val zoomChange = event.calculateZoom()
-                        val panChange = event.calculatePan()
-                        val pointerCount = event.changes.count { it.pressed }
-
-                        if (pointerCount >= 2 || scale > 1.02f) {
-                            val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
-                            scale = nextScale
-                            if (nextScale > 1.02f) {
-                                val maxOffset = (nextScale - 1f) * 600f
-                                offset = Offset(
-                                    x = (offset.x + panChange.x).coerceIn(-maxOffset, maxOffset),
-                                    y = (offset.y + panChange.y).coerceIn(-maxOffset, maxOffset)
-                                )
-                                event.changes.forEach { it.consume() }
-                            } else {
-                                offset = Offset.Zero
-                            }
-                        }
-                    } while (event.changes.any { it.pressed })
-                }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        val displayBitmap = preview.bitmap ?: thumbnail
-        if (displayBitmap != null) {
-            Image(
-                bitmap = displayBitmap.asImageBitmap(),
-                contentDescription = item.filename,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(
-                        scaleX = scale,
-                        scaleY = scale,
-                        translationX = offset.x,
-                        translationY = offset.y
-                    )
-            )
-        }
+    Box(modifier = Modifier.fillMaxSize()) {
+        ZoomablePhotoCanvas(
+            itemKey = item.fingerprint,
+            thumbnail = thumbnail,
+            fullBitmap = preview.bitmap,
+            contentDescription = item.filename,
+            onSingleTap = onSingleTap,
+            onDismissDragProgress = onDismissDragProgress,
+            onDismiss = onDismiss
+        )
 
         if (preview.isLoading) {
             Surface(
@@ -516,178 +482,15 @@ private fun PhotoPageContent(
                     )
                 }
             }
-        } else if (preview.error != null && preview.bitmap == null) {
+        } else if (preview.error != null && preview.bitmap == null && thumbnail == null) {
             Text(
                 text = "${stringResource(R.string.viewer_load_failed)}\n${preview.error}",
                 color = Color(0xFFFFB4AB),
                 textAlign = TextAlign.Center,
-                modifier = Modifier.padding(24.dp)
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp)
             )
         }
-    }
-}
-
-@Composable
-private fun ExifDetailsSheetContent(
-    item: ContentItem,
-    exif: PhotoExifInfo?,
-    isLoading: Boolean
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 8.dp)
-    ) {
-        Text(
-            text = stringResource(R.string.viewer_exif_title),
-            style = MaterialTheme.typography.titleLarge
-        )
-        Spacer(Modifier.height(14.dp))
-
-        // Hero exposure quartet
-        if (exif != null && exif.hasShootingParams) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ExifMetricTile(
-                    label = stringResource(R.string.exif_aperture),
-                    value = exif.aperture ?: "—",
-                    modifier = Modifier.weight(1f)
-                )
-                ExifMetricTile(
-                    label = stringResource(R.string.exif_shutter),
-                    value = exif.shutterSpeed ?: "—",
-                    modifier = Modifier.weight(1f)
-                )
-                ExifMetricTile(
-                    label = stringResource(R.string.exif_iso),
-                    value = exif.iso ?: "—",
-                    modifier = Modifier.weight(1f)
-                )
-                ExifMetricTile(
-                    label = stringResource(R.string.exif_focal_length),
-                    value = exif.focalLength ?: "—",
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-        } else if (isLoading) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = stringResource(R.string.exif_loading),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-        } else {
-            Text(
-                text = stringResource(R.string.exif_unavailable),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium
-            )
-            Spacer(Modifier.height(14.dp))
-        }
-
-        // Structured metadata rows
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                ExifKeyValueRow(stringResource(R.string.exif_filename), item.filename)
-                exif?.cameraModel?.let { ExifKeyValueRow(stringResource(R.string.exif_camera), it) }
-                exif?.lensModel?.let { ExifKeyValueRow(stringResource(R.string.exif_lens), it) }
-                exif?.focalLength35mm?.let {
-                    val combined = if (exif.focalLength != null && exif.focalLength != it) {
-                        "${exif.focalLength} (35mm eq: $it)"
-                    } else it
-                    ExifKeyValueRow(stringResource(R.string.exif_focal_length), combined)
-                }
-                exif?.exposureBias?.let { ExifKeyValueRow(stringResource(R.string.exif_exposure_bias), it) }
-                exif?.whiteBalance?.let { ExifKeyValueRow(stringResource(R.string.exif_white_balance), it) }
-                exif?.meteringMode?.let { ExifKeyValueRow(stringResource(R.string.exif_metering), it) }
-                exif?.flash?.let { ExifKeyValueRow(stringResource(R.string.exif_flash), it) }
-
-                val w = exif?.width?.takeIf { it > 0 } ?: item.imageWidth
-                val h = exif?.height?.takeIf { it > 0 } ?: item.imageHeight
-                if (w > 0 && h > 0) {
-                    ExifKeyValueRow(stringResource(R.string.exif_dimensions), "$w × $h")
-                }
-                if (item.fileSize > 0L) {
-                    ExifKeyValueRow(stringResource(R.string.exif_file_size), formatFileSize(item.fileSize))
-                }
-                val dateStr = exif?.dateTime ?: item.captureDate?.let {
-                    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, Locale.getDefault()).format(it)
-                }
-                if (!dateStr.isNullOrBlank()) {
-                    ExifKeyValueRow(stringResource(R.string.exif_capture_time), dateStr, showDivider = false)
-                }
-            }
-        }
-        Spacer(Modifier.height(20.dp))
-    }
-}
-
-@Composable
-private fun ExifMetricTile(label: String, value: String, modifier: Modifier = Modifier) {
-    Surface(
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        shape = RoundedCornerShape(14.dp),
-        modifier = modifier
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp)
-        ) {
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                maxLines = 1
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f),
-                maxLines = 1
-            )
-        }
-    }
-}
-
-@Composable
-private fun ExifKeyValueRow(label: String, value: String, showDivider: Boolean = true) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 7.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f, fill = false)
-        )
-    }
-    if (showDivider) {
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
     }
 }

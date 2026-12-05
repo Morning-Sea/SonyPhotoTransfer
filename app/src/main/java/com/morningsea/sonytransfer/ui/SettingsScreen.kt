@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,14 +19,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LocationOn
@@ -67,6 +71,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.Lifecycle
@@ -92,7 +97,10 @@ fun SettingsScreen(
     settings: AppSettings,
     savedCameras: List<SavedCamera>,
     cacheSizeBytes: Long,
-    onBack: () -> Unit,
+    installedPacksCount: Int = 0,
+    installedPacksBytes: Long = 0L,
+    listState: LazyListState = rememberLazyListState(),
+    bottomBarPadding: Dp = 0.dp,
     onSetAutoConnect: (Boolean) -> Unit,
     onOpenQrScanner: () -> Unit,
     onDeleteCamera: (String) -> Unit,
@@ -100,6 +108,7 @@ fun SettingsScreen(
     onSelectSafFolder: (uriString: String, displayName: String) -> Unit,
     onSetOrganizeByDate: (Boolean) -> Unit,
     onClearCache: () -> Unit,
+    onOpenExtensionManager: () -> Unit = {},
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetDynamicColor: (Boolean) -> Unit,
     onSetLanguage: (String) -> Unit
@@ -160,25 +169,24 @@ fun SettingsScreen(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.settings_title)) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.action_back)
-                        )
-                    }
-                }
+                title = { Text(stringResource(R.string.settings_title)) }
             )
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(
+                start = 18.dp,
+                end = 18.dp,
+                top = 12.dp,
+                bottom = bottomBarPadding + 20.dp
+            ),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // Section 1: Camera & Connection
@@ -273,6 +281,55 @@ fun SettingsScreen(
                         subtitle = stringResource(R.string.settings_clear_cache_desc, formatFileSize(cacheSizeBytes)),
                         onClick = onClearCache
                     )
+                }
+            }
+
+            // Section 2.5: Optional Codec Extension Packs & Mirrors
+            item {
+                val extSummary = if (installedPacksCount > 0) {
+                    stringResource(
+                        R.string.ext_settings_summary_installed,
+                        installedPacksCount,
+                        formatFileSize(installedPacksBytes)
+                    )
+                } else {
+                    stringResource(R.string.ext_settings_summary_none)
+                }
+                SettingsGroupCard(title = stringResource(R.string.settings_section_extensions)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenExtensionManager)
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Extension,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.ext_manager_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = extSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
 

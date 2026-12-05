@@ -168,6 +168,20 @@ public class PtpSession {
         return ((PtpDataType.Object) response.getData()).mObject;
     }
 
+    /**
+     * Queries an MTP object property value (0x9803), e.g. Sony rotated thumbnail 0xD8B1
+     * or 64-bit ObjectSize 0xDC04.
+     */
+    public byte[] getObjectPropValue(PtpDataType.ObjectHandle objectHandle, long propCode) throws PtpTransport.TransportError, PtpExceptions.PtpProtocolViolation, PtpExceptions.OperationFailed {
+        PtpOperation.Request request = PtpOperation.createRequest(PtpOperation.OPSCODE_MTP_GetObjectPropValue);
+        request.mParameters = new long[]{objectHandle.mValue, propCode};
+        PtpOperation.Response response = mSession.executeTransaction(request);
+        response.validate();
+        if (!response.isSuccess())
+            throw new PtpExceptions.OperationFailed("GetObjectPropValue", response.getResponseCode());
+        return ((PtpDataType.Object) response.getData()).mObject;
+    }
+
     public void initiateCapture() throws PtpTransport.TransportError, PtpExceptions.PtpProtocolViolation, PtpExceptions.OperationFailed {
         initiateCapture(new PtpDataType.StorageID(0), new PtpDataType.ObjectFormatCode(0));
     }

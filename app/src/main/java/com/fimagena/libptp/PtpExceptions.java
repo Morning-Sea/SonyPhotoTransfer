@@ -27,7 +27,11 @@ public class PtpExceptions {
     }
 
     public static class OperationFailed extends PtpError {
-        public OperationFailed(String s, int responseCode) {super("Responder failed on " + s + " (" + Integer.toHexString(responseCode) + ")!");}
+        public final int mResponseCode;
+        public OperationFailed(String s, int responseCode) {
+            super("Responder failed on " + s + " (" + Integer.toHexString(responseCode) + ")!");
+            this.mResponseCode = responseCode;
+        }
     }
 
     public static class PtpProtocolViolation extends PtpError {

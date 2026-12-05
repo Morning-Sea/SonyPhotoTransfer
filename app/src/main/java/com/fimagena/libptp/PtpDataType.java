@@ -127,6 +127,7 @@ public abstract class PtpDataType {
         }
 
         public ArrayType(Class dtClass) {mArrayData = (DT[]) Array.newInstance(dtClass, 0);}
+        public DT[] getElements() {return mArrayData;}
     }
 
 

@@ -21,6 +21,8 @@ data class SavedCamera(
     val macAddress: String? = null,
     /** Real AP BSSID observed from live Wi-Fi scan or active connection (enables silent reconnect) */
     val learnedBssid: String? = null,
+    /** True once WifiNetworkSpecifier has succeeded at least once (user approved in OS dialog) */
+    val specifierApproved: Boolean = false,
     val lastConnectedAt: Long = 0L
 ) {
     val displayTitle: String
@@ -82,6 +84,7 @@ class SavedCameraStore(private val storageFile: File) {
             modelName = resolvedModel,
             macAddress = validMac,
             learnedBssid = existing?.learnedBssid,
+            specifierApproved = existing?.specifierApproved ?: false,
             lastConnectedAt = existing?.lastConnectedAt ?: System.currentTimeMillis()
         )
 
@@ -95,7 +98,8 @@ class SavedCameraStore(private val storageFile: File) {
     fun markConnected(
         ssid: String,
         detectedModelName: String? = null,
-        observedBssid: String? = null
+        observedBssid: String? = null,
+        viaNetworkSpecifier: Boolean = false
     ) {
         val id = ssid.trim().lowercase()
         val validBssid = observedBssid?.trim()?.lowercase()?.takeIf { SavedCamera.isValidBssid(it) }
@@ -104,6 +108,7 @@ class SavedCameraStore(private val storageFile: File) {
                 cam.copy(
                     modelName = detectedModelName?.takeIf { it.isNotBlank() } ?: cam.modelName,
                     learnedBssid = validBssid ?: cam.learnedBssid,
+                    specifierApproved = cam.specifierApproved || viaNetworkSpecifier,
                     lastConnectedAt = System.currentTimeMillis()
                 )
             } else cam
@@ -164,6 +169,7 @@ class SavedCameraStore(private val storageFile: File) {
                     modelName = model.ifBlank { ssid.substringAfter(':', ssid) },
                     macAddress = mac,
                     learnedBssid = learned,
+                    specifierApproved = obj.optBoolean("specifierApproved", false),
                     lastConnectedAt = obj.optLong("lastConnectedAt", 0L)
                 )
                 dedup[id] = cam
@@ -190,6 +196,7 @@ class SavedCameraStore(private val storageFile: File) {
                         put("modelName", cam.modelName)
                         put("macAddress", cam.macAddress.orEmpty())
                         put("learnedBssid", cam.learnedBssid.orEmpty())
+                        put("specifierApproved", cam.specifierApproved)
                         put("lastConnectedAt", cam.lastConnectedAt)
                     }
                 )

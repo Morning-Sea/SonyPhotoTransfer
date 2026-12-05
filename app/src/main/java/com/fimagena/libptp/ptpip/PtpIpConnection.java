@@ -26,6 +26,7 @@ import com.fimagena.libptp.PtpEvent;
 import com.fimagena.libptp.PtpTransport;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.concurrent.BlockingDeque;
@@ -137,10 +138,10 @@ public class PtpIpConnection extends PtpTransport {
                 // ---------------------------------------------------------------------------------
                 // Internal packets
 
-                // if LoadStatus for a transaction --> send onwards
+                // if LoadStatus for a transaction --> send onwards (never block socket reader)
                 if (packet instanceof PtpIpPacket.LoadStatus) {
                     if (((PtpIpPacket.LoadStatus) packet).mLoadedPacket instanceof PtpIpPacket.TransactionPacket)
-                        putBlocking(mTransactionPacketOutQueue, packet);
+                        mTransactionPacketOutQueue.offer(packet);
                 }
 
                 // if Error --> something happened, let's close down and tell everybody
@@ -253,6 +254,8 @@ public class PtpIpConnection extends PtpTransport {
 
     protected void sendCommandChannelPacket(PtpIpPacket packet) throws IOException {mCommandConnection.sendPacket(packet);}
     protected void sendEventChannelPacket(PtpIpPacket.Event packet) throws IOException {mEventConnection.sendPacket(packet);}
+    protected void setStreamTarget(long transactionId, OutputStream out) {mCommandConnection.setStreamTarget(transactionId, out);}
+    protected void clearStreamTarget(long transactionId) {mCommandConnection.clearStreamTarget(transactionId);}
 
     private PtpIpPacket.InitPacket connectChannel(TcpConnection tcpConnection, InetSocketAddress address, PtpIpPacket.InitPacket initPacket, Class expectedAnswer)
             throws PtpIpExceptions.IOError, PtpIpExceptions.MalformedPacket, PtpIpExceptions.ProtocolViolation, PtpIpExceptions.OperationFailed {

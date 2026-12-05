@@ -1,0 +1,65 @@
+name: Build & Publish Codec Extension Packs
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag hosting static codec packs'
+        required: true
+        default: 'codecs-v1'
+      publish_release:
+        description: 'Upload generated assets to GitHub Releases'
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  package-codecs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build & Verify Codec Extension Packs
+        run: |
+          python3 scripts/build_codec_packs.py --out dist/codecs --tag "${{ inputs.release_tag }}"
+          rm -rf dist/codecs/_aar_cache
+          ls -lh dist/codecs
+
+      - name: Upload Codec Artifact Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: codec-packs-${{ inputs.release_tag }}
+          path: dist/codecs/*
+          retention-days: 90
+
+      - name: Publish GitHub Release Assets
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "Codec Extension Packs (${{ inputs.release_tag }})"
+          body: |
+            Optional downloadable native codec extension packs for SonyPhotoTransfer:
+            - `video_mpv` v1.1.0 (libmpv 0.42.0 + FFmpeg 9.0.2: 4K XAVC S H.264/HEVC + LPCM `twos` audio)
+              - License: **GPL-3.0-or-later**
+              - Upstream source & build scripts: https://github.com/jarnedemeulemeester/libmpv-android/tree/v1.1.0
+            - `raw_libraw` v2.0.7 (AndroidLibRaw + LibRaw 0.21.4: full Bayer RAW decoding for Sony `.ARW`)
+              - License: **LGPL-2.1**
+              - Upstream source: https://github.com/dburckh/AndroidLibRaw/tree/2.0.7 & https://github.com/LibRaw/LibRaw/tree/0.21.4
+
+            See `THIRD_PARTY_LICENSES.md` in the main repository for full license notices and combined-work terms.
+            All 64-bit native libraries are 16 KB ELF page aligned and verified against pinned SHA-256 checksums inside the app.
+          files: |
+            dist/codecs/*.zip
+            dist/codecs/manifest.json
+            dist/codecs/SHA256SUMS.txt
+          make_latest: false

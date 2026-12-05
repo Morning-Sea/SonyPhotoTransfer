@@ -48,4 +48,24 @@ class DownloadDedupTest {
         assertTrue(photoB.fingerprint in fallback.downloadedFingerprints)
         assertFalse(legacyPhotoC.fingerprint in fallback.downloadedFingerprints)
     }
+
+    @Test
+    fun removeByFilesClearsHistoryEntriesAndPersistsToDisk() {
+        val historyFile = File(tempFolder.root, "history_delete.json")
+        val store = DownloadHistoryStore(historyFile)
+
+        val photoA = ContentItem(10, "DSC0010.JPG", 4_200_000L, 6000, 4000, 0, 0x3801, Date(1700000000000L), PhotoType.JPEG)
+        val rawB = ContentItem(11, "DSC0010.ARW", 24_800_000L, 6000, 4000, 0, 0xB101, Date(1700000000000L), PhotoType.RAW)
+
+        store.recordDownload(photoA, "content://media/10")
+        store.recordDownload(rawB, "content://media/11")
+
+        // Deleting JPG unmarks only the JPG, keeping RAW untouched
+        store.removeByFiles(listOf("dsc0010.jpg" to 4_200_000L))
+
+        val reloaded = DownloadHistoryStore(historyFile)
+        val res = reloaded.matchDownloaded(listOf(photoA, rawB), emptyList(), scanSucceeded = false)
+        assertFalse(photoA.fingerprint in res.downloadedFingerprints)
+        assertTrue(rawB.fingerprint in res.downloadedFingerprints)
+    }
 }

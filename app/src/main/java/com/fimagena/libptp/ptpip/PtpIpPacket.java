@@ -21,6 +21,7 @@ package com.fimagena.libptp.ptpip;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 
 
 public abstract class PtpIpPacket {
@@ -68,19 +69,45 @@ public abstract class PtpIpPacket {
     }
 
 
-    interface ReadingListener {void onLoaded(PtpIpPacket packet, int loadedBytes);}
-    public static PtpIpPacket readPacket(InputStream in) throws IOException, PtpIpExceptions.MalformedPacket {return readPacket(in, null);}
-    public static PtpIpPacket readPacket(InputStream in, final ReadingListener listener) throws IOException, PtpIpExceptions.MalformedPacket {
+    public static class StreamTarget {
+        public final long mTransactionId;
+        public final OutputStream mOutputStream;
+        public StreamTarget(long transactionId, OutputStream outputStream) {
+            mTransactionId = transactionId;
+            mOutputStream = outputStream;
+        }
+    }
+
+    private static byte[] readExact(InputStream in, int length) throws IOException {
+        byte[] buffer = new byte[length];
+        int pos = 0;
+        while (pos < length) {
+            int read = in.read(buffer, pos, length - pos);
+            if (read == -1) throw new IOException("InputStream closed unexpectedly!");
+            pos += read;
+        }
+        return buffer;
+    }
+
+    private static long readUInt32LE(byte[] b, int offset) {
+        return (b[offset] & 0xFFL)
+            | ((b[offset + 1] & 0xFFL) << 8)
+            | ((b[offset + 2] & 0xFFL) << 16)
+            | ((b[offset + 3] & 0xFFL) << 24);
+    }
+
+    interface ReadingListener {void onLoaded(PtpIpPacket packet, long loadedBytes);}
+    public static PtpIpPacket readPacket(InputStream in) throws IOException, PtpIpExceptions.MalformedPacket {return readPacket(in, null, null);}
+    public static PtpIpPacket readPacket(InputStream in, final ReadingListener listener) throws IOException, PtpIpExceptions.MalformedPacket {return readPacket(in, listener, null);}
+    public static PtpIpPacket readPacket(InputStream in, final ReadingListener listener, final StreamTarget streamTarget) throws IOException, PtpIpExceptions.MalformedPacket {
         // -----------------------------------------------------------------------------------------
         // Read 8-byte PtpIp-header and instantiate correct packet
 
-        DataBuffer ptpIpHeader = new DataBuffer(8);
-        ptpIpHeader.fill(in, 8);
-
-        long packetLength = ptpIpHeader.readUInt32();
+        byte[] hdr = readExact(in, 8);
+        long packetLength = readUInt32LE(hdr, 0);
         if (packetLength < 8) throw new PtpIpExceptions.MalformedPacket("PTP/IP PacketLength header < 8 bytes (" + packetLength + ")");
 
-        long packetType = ptpIpHeader.readUInt32();
+        long packetType = readUInt32LE(hdr, 4);
         final PtpIpPacket packet;
         switch ((int) packetType) {
             case PKT_InitCommandRequest:packet = new InitCommandRequest();  break;
@@ -102,14 +129,81 @@ public abstract class PtpIpPacket {
         packet.mLength = packetLength;
 
         // -----------------------------------------------------------------------------------------
-        // Read payload and create packet
+        // Fast path: stream large PKT_Data / PKT_EndData directly from socket to disk in 64 KB chunks
+
+        if ((packetType == PKT_Data || packetType == PKT_EndData) && streamTarget != null) {
+            if (packetLength < 12L) {
+                throw new PtpIpExceptions.MalformedPacket("PTP/IP Data/EndData length < 12 bytes (" + packetLength + ")");
+            }
+            byte[] txBytes = readExact(in, 4);
+            long txId = readUInt32LE(txBytes, 0);
+            long remaining = packetLength - 12L;
+
+            if (txId == streamTarget.mTransactionId) {
+                if (remaining > 0L) {
+                    byte[] buf = new byte[65536];
+                    long totalRead = 0L;
+                    long lastReportedBytes = 0L;
+                    long lastReportedMs = System.currentTimeMillis();
+                    while (totalRead < remaining) {
+                        int toRead = (int) Math.min((long) buf.length, remaining - totalRead);
+                        int read = in.read(buf, 0, toRead);
+                        if (read == -1) throw new IOException("InputStream closed unexpectedly!");
+                        streamTarget.mOutputStream.write(buf, 0, read);
+                        totalRead += read;
+                        if (listener != null) {
+                            long now = System.currentTimeMillis();
+                            if (totalRead == remaining ||
+                                (totalRead - lastReportedBytes) >= 131072L ||
+                                (now - lastReportedMs) >= 250L) {
+                                lastReportedBytes = totalRead;
+                                lastReportedMs = now;
+                                listener.onLoaded(packet, totalRead);
+                            }
+                        }
+                    }
+                }
+                if (packet instanceof Data) {
+                    ((Data) packet).mTransactionId = txId;
+                    ((Data) packet).mDataPayload = new byte[0];
+                    ((Data) packet).mStreamedByteCount = remaining;
+                } else {
+                    ((EndData) packet).mTransactionId = txId;
+                    ((EndData) packet).mDataPayload = new byte[0];
+                    ((EndData) packet).mStreamedByteCount = remaining;
+                }
+                return packet;
+            } else {
+                if (remaining > Integer.MAX_VALUE) {
+                    throw new PtpIpExceptions.MalformedPacket("Packet too large (" + packetLength + ") for mismatched transaction");
+                }
+                byte[] rest = readExact(in, (int) remaining);
+                if (packet instanceof Data) {
+                    ((Data) packet).mTransactionId = txId;
+                    ((Data) packet).mDataPayload = rest;
+                    ((Data) packet).mStreamedByteCount = -1L;
+                } else {
+                    ((EndData) packet).mTransactionId = txId;
+                    ((EndData) packet).mDataPayload = rest;
+                    ((EndData) packet).mStreamedByteCount = -1L;
+                }
+                return packet;
+            }
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // Standard path: read payload into memory buffer for control/metadata/thumbnail packets
+
+        if ((packetLength - 8L) > Integer.MAX_VALUE) {
+            throw new PtpIpExceptions.MalformedPacket("Packet too large for memory buffer: " + packetLength);
+        }
 
         DataBuffer.LoadingListener loadListener = listener == null ? null : new DataBuffer.LoadingListener() {
-            @Override public void onLoaded(int loadedBytes) {listener.onLoaded(packet, loadedBytes + 8);}
+            @Override public void onLoaded(int loadedBytes) {listener.onLoaded(packet, Math.max(0L, loadedBytes - 4L));}
         };
 
-        DataBuffer ptpIpPayload = new DataBuffer((int) packetLength - 8);
-        ptpIpPayload.fill(in, (int) packetLength - 8, loadListener);
+        DataBuffer ptpIpPayload = new DataBuffer();
+        ptpIpPayload.fill(in, (int) (packetLength - 8L), loadListener);
         packet.readPayload(ptpIpPayload);
 
         return packet;
@@ -351,6 +445,7 @@ public abstract class PtpIpPacket {
 
     public static class Data extends TransactionPacket {
         protected byte[] mDataPayload;                                  // uint8[?]
+        protected long mStreamedByteCount = -1L;
 
         @Override public void writePayload(DataBuffer out) {
             super.writePayload(out);
@@ -360,7 +455,10 @@ public abstract class PtpIpPacket {
             super.readPayload(in);
             mDataPayload = in.readObject();
         }
-        @Override public String toString() {return super.toString() + ":[PayloadLength: " + mDataPayload.length + "]";}
+        @Override public String toString() {
+            long len = mStreamedByteCount >= 0 ? mStreamedByteCount : (mDataPayload != null ? mDataPayload.length : 0);
+            return super.toString() + ":[PayloadLength: " + len + "]";
+        }
 
         public Data() {super(PKT_Data);}
         public Data(long transactionId, DataBuffer dataPayload) {
@@ -373,6 +471,7 @@ public abstract class PtpIpPacket {
 
     public static class EndData extends TransactionPacket {
         protected byte[] mDataPayload;                                  // uint8[?]
+        protected long mStreamedByteCount = -1L;
 
         @Override public void writePayload(DataBuffer out) {
             super.writePayload(out);
@@ -382,7 +481,10 @@ public abstract class PtpIpPacket {
             super.readPayload(in);
             mDataPayload = in.readObject();
         }
-        @Override public String toString() {return super.toString() + ":[PayloadLength: " + mDataPayload.length + "]";}
+        @Override public String toString() {
+            long len = mStreamedByteCount >= 0 ? mStreamedByteCount : (mDataPayload != null ? mDataPayload.length : 0);
+            return super.toString() + ":[PayloadLength: " + len + "]";
+        }
 
         public EndData() {super(PKT_EndData);}
         public EndData(long transactionId, DataBuffer dataPayload) {
@@ -432,9 +534,9 @@ public abstract class PtpIpPacket {
 
     public static class LoadStatus extends InternalPacket {
         public PtpIpPacket mLoadedPacket;
-        public int mLoadedBytes;
+        public long mLoadedBytes;
 
         public LoadStatus() {super(PKT_Invalid);}
-        public LoadStatus(PtpIpPacket packet, int loadedBytes) {this(); mLoadedPacket = packet; mLoadedBytes = loadedBytes;}
+        public LoadStatus(PtpIpPacket packet, long loadedBytes) {this(); mLoadedPacket = packet; mLoadedBytes = loadedBytes;}
     }
 }

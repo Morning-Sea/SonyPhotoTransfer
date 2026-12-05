@@ -67,5 +67,18 @@ class ExifHelperFormatTest {
                 thumbHeight = 120
             )
         )
+
+        // 4. Already portrait-rotated thumbnail (e.g. Sony 0xD8B1 120x160) must never double-rotate
+        assertEquals(
+            ExifInterface.ORIENTATION_NORMAL,
+            ExifHelper.resolveThumbnailOrientation(
+                thumbExifOrientation = ExifInterface.ORIENTATION_UNDEFINED,
+                knownFullOrientation = ExifInterface.ORIENTATION_ROTATE_270,
+                imageWidth = 6000,
+                imageHeight = 4000,
+                thumbWidth = 120,
+                thumbHeight = 160
+            )
+        )
     }
 }

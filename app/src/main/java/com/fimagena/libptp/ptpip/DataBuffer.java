@@ -74,10 +74,12 @@ public class DataBuffer implements PtpTransport.PayloadBuffer {
         mOutputStream = outputStream;
         mStreaming = true;
         mStreamedBytes = 0;
+        mOut = null;
     }
 
     public boolean isStreaming() {return mStreaming;}
     public long getStreamedBytes() {return mStreamedBytes;}
+    public void recordStreamedBytes(long count) {mStreamedBytes += count;}
 
     private void startWrite() {
         if (mStatus != Status.WRITE) {
@@ -150,8 +152,8 @@ public class DataBuffer implements PtpTransport.PayloadBuffer {
 
     @Override public DataBuffer writeUInt64(long uint64) {
         startWrite();
-        if (mIsLE) {writeUInt32(uint64 & 0xFFFFFFFF); writeUInt32(uint64 >> 32);}
-        else       {writeUInt32(uint64 >> 32); writeUInt32(uint64 & 0xFFFFFFFF);}
+        if (mIsLE) {writeUInt32(uint64 & 0xFFFFFFFFL); writeUInt32(uint64 >>> 32);}
+        else       {writeUInt32(uint64 >>> 32); writeUInt32(uint64 & 0xFFFFFFFFL);}
         return this;
     }
 
@@ -200,7 +202,7 @@ public class DataBuffer implements PtpTransport.PayloadBuffer {
     }
 
     @Override public long readUInt64() throws PtpIpExceptions.MalformedPacket {
-        startRead(4);
+        startRead(8);
         long first = readUInt32();
         long second = readUInt32();
         if (mIsLE) {return first + (second << 32);}
@@ -221,10 +223,10 @@ public class DataBuffer implements PtpTransport.PayloadBuffer {
     }
 
     @Override public byte[] readObject() {
-        try {startRead(0);} catch (PtpIpExceptions.MalformedPacket e) {} //can't happen
         if (mStreaming) {
             return new byte[0]; // data was already streamed to file
         }
+        try {startRead(0);} catch (PtpIpExceptions.MalformedPacket e) {} //can't happen
         byte[] byteArray = new byte[mIn.available()];
         mIn.read(byteArray, 0, byteArray.length);
         return byteArray;

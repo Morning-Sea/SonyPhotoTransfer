@@ -9,6 +9,8 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.morningsea.sonytransfer.codec.CodecPreferences
+import com.morningsea.sonytransfer.codec.RawDecoderEngine
 import com.morningsea.sonytransfer.ptp.ContentItem
 import com.morningsea.sonytransfer.ptp.ExifHelper
 import com.morningsea.sonytransfer.ptp.PhotoExifInfo
@@ -30,8 +32,11 @@ import com.morningsea.sonytransfer.transfer.formatTransferSpeed
 import com.morningsea.sonytransfer.wifi.CameraWifiManager
 import com.morningsea.sonytransfer.wifi.NearbyWifiStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +53,7 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "CameraVM"
 
@@ -56,7 +62,7 @@ private const val STALL_WATCHDOG_MS = 12_000L
 private const val MAX_AUTO_RETRIES = 3
 private const val MAX_PREVIEW_CACHE_BYTES = 250L * 1024L * 1024L
 
-enum class AppRoute { CONNECT, QR_SCANNER, GALLERY, PHOTO_VIEWER, SETTINGS }
+enum class AppRoute { CONNECT, QR_SCANNER, GALLERY, PHOTO_VIEWER }
 
 enum class ConnectionState { DISCONNECTED, CONNECTING_WIFI, CONNECTING_PTP, READY, ERROR }
 
@@ -82,7 +88,7 @@ data class TransferTask(
 ) {
     val progress: Float
         get() = when {
-            status == TransferStatus.COMPLETED -> 1f
+            status == TransferStatus.COMPLETED || status == TransferStatus.SKIPPED -> 1f
             totalBytes <= 0L -> 0f
             else -> (bytesTransferred.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
         }
@@ -160,33 +166,56 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private val thumbCacheDir = File(application.cacheDir, "thumbnails").apply { mkdirs() }
     private val previewCacheDir = File(application.cacheDir, "previews").apply { mkdirs() }
+    private val localArwThumbCacheDir = File(application.cacheDir, "local_arw_thumbs")
     private val thumbSemaphore = Semaphore(2)
     private val memoryThumbCache = LruCache<String, Bitmap>(120)
     private val memoryPreviewCache = LruCache<String, PreviewState>(6)
     private val orientationByFingerprint = ConcurrentHashMap<String, Int>()
+    private val ioCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeStreamHandle = AtomicReference<MediaSaver.StreamHandle?>(null)
 
     private var nearbyScanJob: Job? = null
     private var connectJob: Job? = null
     private var transferJob: Job? = null
 
+    private val _localLibraryVersion = MutableStateFlow(0L)
+    val localLibraryVersion: StateFlow<Long> = _localLibraryVersion.asStateFlow()
+
+    @Volatile private var transferTabActive = true
     private val userCancelledImmediately = AtomicBoolean(false)
     private val stopAfterCurrentFlag = AtomicBoolean(false)
     private val autoConnectTriggeredThisVisit = AtomicBoolean(false)
 
     init {
         refreshCacheSize()
+        ioCleanupScope.launch {
+            MediaSaver.purgeOrphanPendingEntries(appContext)
+            thumbCacheDir.listFiles()
+                ?.filter { !it.name.startsWith("v2_") }
+                ?.forEach { it.delete() }
+        }
     }
 
     // ── Navigation ───────────────────────────────────────────────────────
 
+    fun setTransferTabActive(active: Boolean) {
+        transferTabActive = active
+    }
+
+    fun onLocalFilesDeleted(
+        deleted: List<Pair<String, Long>>,
+        deletedUris: Set<String> = emptySet()
+    ) {
+        if (deleted.isEmpty() && deletedUris.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            historyStore.removeByFiles(deleted, deletedUris)
+            refreshDeduplicationSync()
+        }
+    }
+
     fun openQrScanner() {
         stopNearbyCameraScan()
         _uiState.update { it.copy(route = AppRoute.QR_SCANNER) }
-    }
-
-    fun openSettings() {
-        refreshCacheSize()
-        _uiState.update { it.copy(route = AppRoute.SETTINGS) }
     }
 
     fun navigateBack(): Boolean {
@@ -196,19 +225,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(route = AppRoute.GALLERY) }
                 true
             }
-            AppRoute.SETTINGS -> {
+            AppRoute.QR_SCANNER -> {
                 val target = if (state.connectionState == ConnectionState.READY) {
                     AppRoute.GALLERY
                 } else {
                     AppRoute.CONNECT
                 }
                 _uiState.update { it.copy(route = target) }
-                if (target == AppRoute.CONNECT) startNearbyCameraScan()
-                true
-            }
-            AppRoute.QR_SCANNER -> {
-                _uiState.update { it.copy(route = AppRoute.CONNECT) }
-                startNearbyCameraScan()
+                if (target == AppRoute.CONNECT && transferTabActive) startNearbyCameraScan()
                 true
             }
             AppRoute.GALLERY -> {
@@ -236,6 +260,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun updateViewerIndex(indexInFilteredList: Int) {
+        _uiState.update { state ->
+            val safeIdx = indexInFilteredList.coerceAtLeast(0)
+            if (state.route == AppRoute.PHOTO_VIEWER && state.viewerIndex != safeIdx) {
+                state.copy(viewerIndex = safeIdx)
+            } else {
+                state
+            }
+        }
+    }
+
     fun dismissSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
@@ -248,7 +283,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             var tick = 0
             while (isActive) {
                 val state = _uiState.value
-                if (state.route != AppRoute.CONNECT ||
+                if (!transferTabActive ||
+                    state.route != AppRoute.CONNECT ||
                     state.connectionState == ConnectionState.CONNECTING_WIFI ||
                     state.connectionState == ConnectionState.CONNECTING_PTP ||
                     state.connectionState == ConnectionState.READY
@@ -377,7 +413,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             // Brief settle delay so camera DHCP / TCP stack finishes initializing after association
             delay(500)
-            establishPtpAndLoadGallery(lease.network, camera, observedBssid)
+            establishPtpAndLoadGallery(
+                network = lease.network,
+                savedCamera = camera,
+                observedBssid = observedBssid,
+                viaNetworkSpecifier = lease.isAppManaged
+            )
         }
     }
 
@@ -407,7 +448,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun establishPtpAndLoadGallery(
         network: android.net.Network?,
         savedCamera: SavedCamera?,
-        observedBssid: String? = null
+        observedBssid: String? = null,
+        viaNetworkSpecifier: Boolean = false
     ) {
         val cameraIp = cameraClient.getGatewayIp(appContext, network) ?: "192.168.122.1"
         _uiState.update {
@@ -445,7 +487,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             ?: observedBssid
             ?: wifiManager.getCurrentWifiBssid(network)
         if (savedCamera != null) {
-            savedCameraStore.markConnected(savedCamera.ssid, modelName, finalBssid)
+            savedCameraStore.markConnected(
+                ssid = savedCamera.ssid,
+                detectedModelName = modelName,
+                observedBssid = finalBssid,
+                viaNetworkSpecifier = viaNetworkSpecifier
+            )
         }
 
         _uiState.update {
@@ -563,36 +610,52 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Cleanly disconnects PTP/IP and releases camera Wi-Fi so the phone regains internet at once.
-     * Also enables a manual-disconnect guard so auto-connect does not immediately re-join.
+     * Cleanly disconnects PTP/IP and releases camera Wi-Fi without ever blocking the UI thread.
      */
     fun disconnect(manualByUser: Boolean = true) {
         connectJob?.cancel()
         if (_uiState.value.isTransferring) {
-            stopTransferImmediately()
+            userCancelledImmediately.set(true)
+            stopAfterCurrentFlag.set(true)
+            transferJob?.cancel()
+            DownloadForegroundService.stop(appContext, showCompletionNotice = false)
         }
-        cameraClient.disconnect()
-        val releasedAppWifi = wifiManager.releaseWifi()
-        val stillOnSystemCameraWifi = !releasedAppWifi &&
-            (wifiManager.getCurrentWifiSsid()?.startsWith("DIRECT-", ignoreCase = true) == true)
 
+        val wasAppManaged = wifiManager.currentLease?.isAppManaged == true
         autoConnectTriggeredThisVisit.set(false)
+
+        // Update UI immediately (< 1ms) so Main Thread can never ANR
         _uiState.update { state ->
             UiState(
                 route = AppRoute.CONNECT,
                 connectionState = ConnectionState.DISCONNECTED,
-                statusMessage = if (releasedAppWifi) {
+                statusMessage = if (wasAppManaged) {
                     appContext.getString(R.string.status_wifi_released)
                 } else {
                     appContext.getString(R.string.status_ready)
                 },
                 manualDisconnectPausedAuto = manualByUser,
-                showSystemWifiHint = stillOnSystemCameraWifi,
+                showSystemWifiHint = false,
                 cacheSizeBytes = state.cacheSizeBytes,
-                snackbarMessage = if (releasedAppWifi) {
+                snackbarMessage = if (wasAppManaged) {
                     appContext.getString(R.string.status_wifi_released)
                 } else null
             )
+        }
+
+        // Perform all socket & network teardown strictly off the Main Thread
+        ioCleanupScope.launch {
+            cameraClient.forceAbort()
+            activeStreamHandle.getAndSet(null)?.let {
+                MediaSaver.cleanupFailedStream(appContext, it)
+            }
+            val releasedAppWifi = wifiManager.releaseWifi()
+            val stillOnSystemCameraWifi = !releasedAppWifi &&
+                (wifiManager.isSonyCameraGatewayActive() ||
+                    wifiManager.getCurrentWifiSsid()?.startsWith("DIRECT-", ignoreCase = true) == true)
+            if (stillOnSystemCameraWifi) {
+                _uiState.update { it.copy(showSystemWifiHint = true) }
+            }
         }
         startNearbyCameraScan()
     }
@@ -685,51 +748,51 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         memoryThumbCache.get(cacheKey)?.let { return it }
 
         return withContext(Dispatchers.IO) {
-            val diskFile = File(thumbCacheDir, "$cacheKey.jpg")
-            if (diskFile.exists() && diskFile.length() > 0L) {
-                val bmp = decodeThumbForItem(diskFile.readBytes(), item)
-                if (bmp != null) {
-                    memoryThumbCache.put(cacheKey, bmp)
-                    return@withContext bmp
+            val diskFile = File(thumbCacheDir, "v2_$cacheKey.jpg")
+            val orientFile = File(thumbCacheDir, "v2_$cacheKey.orient")
+
+            // Restore persisted EXIF orientation if previously fetched
+            if (!orientationByFingerprint.containsKey(item.fingerprint) && orientFile.exists()) {
+                orientFile.readText().trim().toIntOrNull()?.let { savedOrient ->
+                    orientationByFingerprint[item.fingerprint] = savedOrient
                 }
             }
 
-            // Videos rarely expose PTP thumbnails; still try once via semaphore
-            thumbSemaphore.withPermit {
-                val res = cameraClient.getThumbnail(item.handle)
-                if (res.isSuccess) {
-                    val bytes = res.getOrThrow()
-                    try {
-                        FileOutputStream(diskFile).use { it.write(bytes) }
-                    } catch (_: Exception) {}
-                    val bmp = decodeThumbForItem(bytes, item)
-                    if (bmp != null) memoryThumbCache.put(cacheKey, bmp)
-                    bmp
-                } else {
-                    null
+            val fromDiskCache = diskFile.exists() && diskFile.length() > 0L
+            val thumbBytes: ByteArray? = if (fromDiskCache) {
+                diskFile.readBytes()
+            } else {
+                thumbSemaphore.withPermit {
+                    val res = cameraClient.getThumbnail(item.handle)
+                    if (res.isSuccess) {
+                        val bytes = res.getOrThrow()
+                        try {
+                            FileOutputStream(diskFile).use { it.write(bytes) }
+                        } catch (_: Exception) {}
+                        bytes
+                    } else null
                 }
             }
-        }
-    }
 
-    private fun decodeThumbForItem(bytes: ByteArray, item: ContentItem): Bitmap? {
-        val thumbOrient = ExifHelper.readOrientationFromBytes(bytes)
-        if (thumbOrient != androidx.exifinterface.media.ExifInterface.ORIENTATION_UNDEFINED &&
-            thumbOrient != androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
-        ) {
-            orientationByFingerprint[item.fingerprint] = thumbOrient
+            if (thumbBytes == null) return@withContext null
+
+            val resolvedOrient = orientationByFingerprint[item.fingerprint]
+            val bmp = ExifHelper.decodeThumbnailBitmap(
+                bytes = thumbBytes,
+                knownOrientation = resolvedOrient,
+                imageWidth = item.imageWidth,
+                imageHeight = item.imageHeight,
+                maxEdgePx = 420
+            )
+            if (!fromDiskCache) {
+                Log.i(
+                    TAG,
+                    "Thumbnail ${item.filename}: ${thumbBytes.size}B, thumbExif=${ExifHelper.readOrientationFromBytes(thumbBytes)}, decoded=${bmp?.width}x${bmp?.height}"
+                )
+            }
+            if (bmp != null) memoryThumbCache.put(cacheKey, bmp)
+            bmp
         }
-        Log.d(
-            TAG,
-            "Thumb ${item.filename}: exifOrient=$thumbOrient img=${item.imageWidth}x${item.imageHeight} cachedOrient=${orientationByFingerprint[item.fingerprint]}"
-        )
-        return ExifHelper.decodeThumbnailBitmap(
-            bytes = bytes,
-            knownOrientation = orientationByFingerprint[item.fingerprint],
-            imageWidth = item.imageWidth,
-            imageHeight = item.imageHeight,
-            maxEdgePx = 420
-        )
     }
 
     // ── Full-Resolution Photo Preview & EXIF Extraction ──────────────────
@@ -766,12 +829,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 // Refresh grid thumbnail next time it composes with the verified EXIF orientation
                 memoryThumbCache.remove(cacheKey)
             }
-            val bmp = ExifHelper.decodePreviewBitmap(
-                file = diskFile,
-                photoType = item.photoType,
-                orientation = orientation,
-                maxEdgePx = 2560
-            )
+            val bmp = if (item.photoType == PhotoType.RAW && RawDecoderEngine.isAvailable(appContext)) {
+                val quality = CodecPreferences(appContext).settings.value.rawDecodeQuality
+                RawDecoderEngine.decodeFile(
+                    context = appContext,
+                    file = diskFile,
+                    quality = quality,
+                    fallbackExifOrientation = orientation
+                ) ?: ExifHelper.decodePreviewBitmap(
+                        file = diskFile,
+                        photoType = item.photoType,
+                        orientation = orientation,
+                        maxEdgePx = 2560
+                    )
+            } else {
+                ExifHelper.decodePreviewBitmap(
+                    file = diskFile,
+                    photoType = item.photoType,
+                    orientation = orientation,
+                    maxEdgePx = 2560
+                )
+            }
             val state = PreviewState(
                 isLoading = false,
                 bitmap = bmp,
@@ -920,18 +998,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Hard stop: aborts current file immediately, cleans partial output, preserves remaining queue */
+    /** Hard stop: aborts current file immediately on IO thread (never blocks Main Thread / zero ANR) */
     fun stopTransferImmediately() {
         userCancelledImmediately.set(true)
         stopAfterCurrentFlag.set(true)
-        _uiState.update {
-            it.copy(
-                showCancelConfirmDialog = false,
-                stopAfterCurrentRequested = false
-            )
-        }
-        // Force-close blocked PTP socket so IO exits immediately rather than finishing a 2GB video
-        cameraClient.forceAbort()
         transferJob?.cancel()
 
         _uiState.update { state ->
@@ -949,6 +1019,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 } else task
             }
             state.copy(
+                showCancelConfirmDialog = false,
+                stopAfterCurrentRequested = false,
                 transferTasks = pausedTasks,
                 isTransferring = false,
                 reconnectAttempt = 0,
@@ -956,13 +1028,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 overallEtaSeconds = null
             )
         }
-        persistUnfinishedTasks()
         DownloadForegroundService.stop(appContext, showCompletionNotice = false)
 
-        // Quietly restore a clean PTP session so the user can keep browsing or hit Resume in 1 tap
-        viewModelScope.launch {
+        // Force-close blocked PTP socket & persist queue strictly off the Main Thread,
+        // then quietly restore a clean PTP session so user can keep browsing or hit Resume.
+        val ip = _uiState.value.cameraIp.ifBlank { "192.168.122.1" }
+        ioCleanupScope.launch {
+            cameraClient.forceAbort()
+            activeStreamHandle.getAndSet(null)?.let {
+                MediaSaver.cleanupFailedStream(appContext, it)
+            }
+            persistUnfinishedTasks()
             delay(400)
-            val ip = _uiState.value.cameraIp.ifBlank { "192.168.122.1" }
             if (_uiState.value.connectionState == ConnectionState.READY) {
                 cameraClient.connectToCamera(ip)
             }
@@ -1038,12 +1115,44 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun transferSingleWithRecovery(taskIndex: Int, initialTask: TransferTask): Boolean {
+        if (userCancelledImmediately.get()) return false
         var currentItem = initialTask.item
         val currentSettings = settings.value
+        val mediaType = if (currentItem.photoType == PhotoType.VIDEO) {
+            MediaSaver.MediaType.VIDEO
+        } else {
+            MediaSaver.MediaType.IMAGE
+        }
 
-        // Fast path: if this JPEG was already loaded in full-res preview cache, copy straight to gallery!
-        if (currentItem.photoType == PhotoType.JPEG) {
-            val cachedPreview = File(previewCacheDir, "${hashKey(currentItem.fingerprint)}.jpg")
+        // Write-layer duplicate guard: never let MediaStore silently auto-rename DCF files
+        val expectedForCheck = currentItem.fileSize.takeIf { it > 0L }
+            ?: cameraClient.getObjectSize(currentItem.handle)
+        if (expectedForCheck > 0L && currentItem.fileSize <= 0L) {
+            currentItem = currentItem.copy(fileSize = expectedForCheck)
+        }
+        val decision = withContext(Dispatchers.IO) {
+            MediaSaver.prepareTarget(
+                context = appContext,
+                settings = currentSettings,
+                filename = currentItem.safeFilename,
+                type = mediaType,
+                captureDate = currentItem.captureDate,
+                expectedSize = expectedForCheck
+            )
+        }
+        Log.i(TAG, "Target decision for ${currentItem.safeFilename} (size=$expectedForCheck): $decision")
+        val targetFilename = when (decision) {
+            is MediaSaver.TargetDecision.AlreadySaved -> {
+                markTaskSkippedExisting(taskIndex, currentItem, decision.uri)
+                return true
+            }
+            is MediaSaver.TargetDecision.WriteAs -> decision.filename
+        }
+
+        // Fast path: if this JPEG or RAW was already loaded in full-res preview cache, copy straight to gallery!
+        if (currentItem.photoType == PhotoType.JPEG || currentItem.photoType == PhotoType.RAW) {
+            val ext = if (currentItem.photoType == PhotoType.RAW) "arw" else "jpg"
+            val cachedPreview = File(previewCacheDir, "${hashKey(currentItem.fingerprint)}.$ext")
             if (cachedPreview.exists() && cachedPreview.length() > 0L &&
                 (currentItem.fileSize <= 0L || cachedPreview.length() == currentItem.fileSize)
             ) {
@@ -1055,7 +1164,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         context = appContext,
                         settings = currentSettings,
                         cachedFile = cachedPreview,
-                        filename = currentItem.safeFilename,
+                        filename = targetFilename,
                         type = MediaSaver.MediaType.IMAGE,
                         captureDate = currentItem.captureDate
                     )
@@ -1073,11 +1182,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
             val totalSize = currentItem.fileSize.takeIf { it > 0L }
                 ?: cameraClient.getObjectSize(currentItem.handle)
-            val mediaType = if (currentItem.photoType == PhotoType.VIDEO) {
-                MediaSaver.MediaType.VIDEO
-            } else {
-                MediaSaver.MediaType.IMAGE
-            }
 
             updateTaskAt(taskIndex) {
                 it.copy(
@@ -1095,7 +1199,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 MediaSaver.openOutputStream(
                     context = appContext,
                     settings = currentSettings,
-                    filename = currentItem.safeFilename,
+                    filename = targetFilename,
                     type = mediaType,
                     captureDate = currentItem.captureDate
                 )
@@ -1109,6 +1213,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val streamHandle = streamOpen.getOrThrow()
+            activeStreamHandle.set(streamHandle)
             val tracker = SpeedEtaTracker().also { it.reset() }
             val lastProgressMs = AtomicLong(System.currentTimeMillis())
             val stalledFlag = AtomicBoolean(false)
@@ -1127,61 +1232,75 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             var lastNotifMs = 0L
-            val dlResult = try {
-                cameraClient.downloadPhotoToStream(
-                    handle = currentItem.handle,
-                    totalSize = totalSize,
-                    outputStream = streamHandle.stream
-                ) { read, expected ->
-                    lastProgressMs.set(System.currentTimeMillis())
-                    val now = System.currentTimeMillis()
-                    val metrics = tracker.update(read, expected, now)
-                    if (metrics != null) {
-                        val (speed, fileEta) = metrics
-                        updateTaskProgressAndOverall(taskIndex, read, expected, speed, fileEta)
+            try {
+                val dlResult = try {
+                    cameraClient.downloadPhotoToStream(
+                        handle = currentItem.handle,
+                        totalSize = totalSize,
+                        outputStream = streamHandle.stream
+                    ) { read, expected ->
+                        lastProgressMs.set(System.currentTimeMillis())
+                        val now = System.currentTimeMillis()
+                        val metrics = tracker.update(read, expected, now)
+                        if (metrics != null) {
+                            val (speed, fileEta) = metrics
+                            updateTaskProgressAndOverall(taskIndex, read, expected, speed, fileEta)
 
-                        if (now - lastNotifMs >= 700L) {
-                            lastNotifMs = now
-                            pushTransferNotification(taskIndex, currentItem, read, expected, speed, fileEta)
+                            if (now - lastNotifMs >= 700L) {
+                                lastNotifMs = now
+                                pushTransferNotification(taskIndex, currentItem, read, expected, speed, fileEta)
+                            }
                         }
                     }
+                } finally {
+                    watchdogJob.cancel()
                 }
-            } finally {
-                watchdogJob.cancel()
-            }
 
-            if (dlResult.isSuccess && !userCancelledImmediately.get() && !stalledFlag.get()) {
-                withContext(Dispatchers.IO) {
-                    MediaSaver.finalizeStream(appContext, streamHandle)
+                if (dlResult.isSuccess && !userCancelledImmediately.get() && !stalledFlag.get()) {
+                    val finalized = withContext(NonCancellable + Dispatchers.IO) {
+                        MediaSaver.finalizeStream(appContext, streamHandle)
+                    }
+                    activeStreamHandle.compareAndSet(streamHandle, null)
+                    if (finalized) {
+                        markTaskCompleted(taskIndex, currentItem, streamHandle.uri, totalSize)
+                        return true
+                    } else {
+                        return false
+                    }
                 }
-                markTaskCompleted(taskIndex, currentItem, streamHandle.uri, totalSize)
-                return true
-            }
 
-            // Always wipe partial output so corrupted files never remain in the gallery
-            withContext(Dispatchers.IO) {
-                MediaSaver.cleanupFailedStream(appContext, streamHandle)
-            }
-
-            if (userCancelledImmediately.get()) return false
-
-            // Automatic tiered reconnection on network hiccup / stall
-            attempt++
-            if (attempt > MAX_AUTO_RETRIES) {
-                val reason = if (stalledFlag.get()) {
-                    "Connection stalled"
-                } else {
-                    dlResult.exceptionOrNull()?.message ?: "Transfer interrupted"
+                // Always wipe partial output so corrupted files never remain in the gallery
+                withContext(NonCancellable + Dispatchers.IO) {
+                    MediaSaver.cleanupFailedStream(appContext, streamHandle)
                 }
-                updateTaskAt(taskIndex) {
-                    it.copy(
-                        status = TransferStatus.FAILED,
-                        speedBytesPerSec = 0L,
-                        etaSeconds = null,
-                        errorMessage = reason
-                    )
+                activeStreamHandle.compareAndSet(streamHandle, null)
+
+                if (userCancelledImmediately.get()) return false
+
+                // Automatic tiered reconnection on network hiccup / stall
+                attempt++
+                if (attempt > MAX_AUTO_RETRIES) {
+                    val reason = if (stalledFlag.get()) {
+                        "Connection stalled"
+                    } else {
+                        dlResult.exceptionOrNull()?.message ?: "Transfer interrupted"
+                    }
+                    updateTaskAt(taskIndex) {
+                        it.copy(
+                            status = TransferStatus.FAILED,
+                            speedBytesPerSec = 0L,
+                            etaSeconds = null,
+                            errorMessage = reason
+                        )
+                    }
+                    return false
                 }
-                return false
+            } catch (e: CancellationException) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    MediaSaver.cleanupFailedStream(appContext, streamHandle)
+                }
+                activeStreamHandle.compareAndSet(streamHandle, null)
+                throw e
             }
 
             val recoveredItem = attemptAutoReconnectAndRelocate(taskIndex, currentItem, attempt)
@@ -1319,6 +1438,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun markTaskCompleted(taskIndex: Int, item: ContentItem, savedUri: String, finalBytes: Long) {
         historyStore.recordDownload(item, savedUri)
+        _localLibraryVersion.update { it + 1L }
         _uiState.update { state ->
             val list = state.transferTasks.toMutableList()
             if (taskIndex in list.indices) {
@@ -1326,6 +1446,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     status = TransferStatus.COMPLETED,
                     bytesTransferred = finalBytes,
                     totalBytes = finalBytes,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = 0L,
+                    savedUri = savedUri
+                )
+            }
+            state.copy(
+                transferTasks = list,
+                downloadedFingerprints = state.downloadedFingerprints + item.fingerprint,
+                localUriByFingerprint = state.localUriByFingerprint + (item.fingerprint to savedUri)
+            )
+        }
+    }
+
+    private fun markTaskSkippedExisting(taskIndex: Int, item: ContentItem, savedUri: String) {
+        historyStore.recordDownload(item, savedUri)
+        _uiState.update { state ->
+            val list = state.transferTasks.toMutableList()
+            if (taskIndex in list.indices) {
+                list[taskIndex] = list[taskIndex].copy(
+                    item = item,
+                    status = TransferStatus.SKIPPED,
+                    bytesTransferred = item.fileSize,
+                    totalBytes = item.fileSize,
                     speedBytesPerSec = 0L,
                     etaSeconds = 0L,
                     savedUri = savedUri
@@ -1417,8 +1560,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.IO) {
             memoryThumbCache.evictAll()
             memoryPreviewCache.evictAll()
+            RawDecoderEngine.clearCache()
             thumbCacheDir.listFiles()?.forEach { it.delete() }
             previewCacheDir.listFiles()?.forEach { it.delete() }
+            localArwThumbCacheDir.listFiles()?.forEach { it.delete() }
             refreshCacheSize()
             _uiState.update {
                 it.copy(snackbarMessage = appContext.getString(R.string.settings_cache_cleared))
@@ -1428,23 +1573,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshCacheSize() {
         viewModelScope.launch(Dispatchers.IO) {
-            val size = directorySize(thumbCacheDir) + directorySize(previewCacheDir)
+            val size = directorySize(thumbCacheDir) +
+                directorySize(previewCacheDir) +
+                directorySize(localArwThumbCacheDir)
             _uiState.update { it.copy(cacheSizeBytes = size) }
         }
     }
 
     private fun rescanDeduplication() {
+        if (_uiState.value.contents.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshDeduplicationSync()
+        }
+    }
+
+    private fun refreshDeduplicationSync() {
         val items = _uiState.value.contents
         if (items.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val scan = MediaSaver.scanExistingFiles(appContext, settings.value)
-            val dedup = historyStore.matchDownloaded(items, scan.entries, scan.succeeded)
-            _uiState.update {
-                it.copy(
-                    downloadedFingerprints = dedup.downloadedFingerprints,
-                    localUriByFingerprint = dedup.localUriByFingerprint
-                )
-            }
+        val scan = MediaSaver.scanExistingFiles(appContext, settings.value)
+        val dedup = historyStore.matchDownloaded(items, scan.entries, scan.succeeded)
+        _uiState.update {
+            it.copy(
+                downloadedFingerprints = dedup.downloadedFingerprints,
+                localUriByFingerprint = dedup.localUriByFingerprint
+            )
         }
     }
 
@@ -1473,8 +1625,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isTransferring) {
             DownloadForegroundService.stop(appContext, showCompletionNotice = false)
         }
-        cameraClient.disconnect()
-        wifiManager.releaseWifi()
+        ioCleanupScope.launch {
+            cameraClient.forceAbort()
+            activeStreamHandle.getAndSet(null)?.let {
+                MediaSaver.cleanupFailedStream(appContext, it)
+            }
+            wifiManager.releaseWifi()
+        }
         super.onCleared()
     }
 }

@@ -70,12 +70,16 @@
 | `service/DownloadForegroundService.kt` | 传输前台保活服务、通知栏实时速度/ETA、WakeLock + WifiLock |
 | `transfer/TransferMetrics.kt` | EWMA 速度/ETA 计算器、按日期分组与多选逻辑 |
 | `util/PermissionHelper.kt` | 权限快照与主动申请入口（含 OEM 忽略电池优化/完全后台行为弹窗） |
-| `CameraViewModel.kt` | 核心状态机、12s 断流看门狗、3 次自动重连、防误触取消与预览缓存复用 |
-| `MainActivity.kt` & `ui/` | Material You (M3) 全套页面（首页、扫码、分组相册、大图 EXIF 预览、传输队列、设置） |
-| `DataBuffer.java` | libptp 数据缓冲，**大文件流式下载关键改造点** |
-| `PtpIpSession.java` | libptp 会话层，**流式接收 + 安全取消中断改造点** |
+| `CameraViewModel.kt` | 核心状态机、12s 断流看门狗、3 次自动重连、防误触取消与 JPEG/RAW 预览缓存复用 |
+| `local/LocalGalleryViewModel.kt` & `LocalMediaRepository.kt` | 独立离线本地照片管理引擎（下载目录/整机相册切换、Scoped Storage 安全删图与同步去重） |
+| `codec/` (`CodecCatalog`, `CodecPackManager`, `NativePackLoader`, `RawDecoderEngine`, `MpvPlayerController`, `CodecViewModel`) | 按需下载的可选扩展包（视频 `libmpv` + RAW `LibRaw`）、多源/自建源切换、固化 SHA-256 校验与只读动态加载 |
+| `MainActivity.kt` & `ui/` | Material You (M3) 全套页面（底部导航、首页、扫码、分组相册、本地照片页、大图 EXIF/RAW 预览、内置视频播放器、扩展包管理页、传输队列、设置） |
+| `scripts/build_codec_packs.py` & `THIRD_PARTY_LICENSES.md` | 确定性 16 KB 对齐扩展包打包工具、`manifest.json` 生成器与第三方开源合规清单 |
+| `DataBuffer.java` | libptp 数据缓冲，**0 字节预分配 + streaming 模式统计** |
+| `PtpIpPacket.java` | libptp 封包/解包，**64 KB Socket 直写文件流、>4 GB 多包支持** |
+| `PtpIpSession.java` | libptp 会话层，**流式接收、未知长度 `StartData`、安全取消中断改造点** |
 | `TcpConnection.java` | libptp TCP 层，**8s 连接超时 + close() 强制关闭 Socket** |
-| `PtpSession.java` | libptp 高层 API，`getObjectToStream()` |
+| `PtpSession.java` | libptp 高层 API，`getObjectToStream()`、`getObjectPropValue()` |
 | `PtpTransport.java` | 接口层，带 `OutputStream` 的 executeTransaction |
 
 ### 3.3 PTP/IP 连接流程
@@ -103,37 +107,34 @@
 
 ---
 
-## 4. 流式下载改造详解
+## 4. 流式下载改造详解（64 KB 恒定内存 + >4 GB 支持）
 
-这是本项目最核心、最困难的改动。原始 libptp 的 `getObject()` 会把整个文件读进内存再返回 `byte[]`，对大视频必然 OOM。
+这是本项目最核心、最困难的改动。原始 libptp 的 `getObject()` 会把整个文件读进内存再返回 `byte[]`，且 `DataBuffer`/`LoadStatus` 使用 32 位 `int` 预分配与计数，对大视频必然 OOM 或溢出。
 
-### 改造点 1：DataBuffer 增加 streaming 模式
-- 新增 `enableStreaming(OutputStream)`
-- `writeObject(byte[])` 在 streaming 模式下直接写到文件流，不写入内部 `ByteArrayOutputStream`
-- `readObject()` 在 streaming 模式下返回空数组（数据已流到文件）
+### 改造点 1：Socket 层直接 64 KB 分块落盘（`PtpIpPacket.readPacket()`）
+- 新增 `PtpIpPacket.StreamTarget(txId, outputStream)`，在读取 `PKT_Data` / `PKT_EndData` 时用固定 `byte[65536]` 缓冲区从 Socket 直接写入 `OutputStream`，不再把单包 payload 读进堆内存
+- 包长度与已读取字节全链路使用 `long`（单包最高支持 4 GB，超出 4 GB 时多 `PKT_Data` 包自动拼接）
+- 进度回调每 ≥128 KB 或 ≥250 ms 节流上报，并在 `TcpConnection` 中通过非阻塞 `offer()` 投递及刷新活动时间戳
 
-### 改造点 2：PtpTransport.Session 接口扩展
-新增：`executeTransaction(Request, DataLoadListener, OutputStream)`
+### 改造点 2：`DataBuffer` 0 字节预分配与 streaming 模式
+- 新增 `enableStreaming(OutputStream)` 与 `recordStreamedBytes(long)`
+- streaming 模式下 `mOut = null`、`readObject()` 直接返回空数组
+- `writeUInt64()` / `readUInt64()` 完整支持 64 位无符号整数（如 10 GB 级 `StartData` 长度）
 
-### 改造点 3：PtpIpSession 数据接收
-在 `StartData` 包到达时：
-```java
-if (outputStream != null) {
-    dataIn.enableStreaming(outputStream);
-}
-```
-后续 `Data` / `EndData` 包自动走 streaming。
+### 改造点 3：`PtpIpSession` 流式接管与未知长度 `StartData`
+- `StartData` 到达时对 `outputStream != null` 注册 `StreamTarget` 且仅创建 0 字节 `new DataBuffer()`
+- 按 ISO 15740 兼容 `mDataLength == 0xFFFFFFFFFFFFFFFF (-1L)` 未知长度流式接收，遇到已知 `long` 长度时仍严格校验 `dataRemaining`
+- 接收 `Data` / `EndData` 时只累加 `mStreamedByteCount`，并支持 `interrupt()` / `close()` 即时中断等待
 
-### 改造点 4：PtpSession 高层 API
-新增：
-```java
-void getObjectToStream(ObjectHandle handle, OutputStream stream, DataLoadListener listener)
-```
+### 改造点 4：超过 4 GB 体积查询（`SonyCameraClient`）
+- 标准 PTP `GetObjectInfo` 的 `mObjectCompressedSize` 为 32 位，>4 GB 文件时相机会返回 `0xFFFFFFFF`
+- 若相机支持 MTP `0x9803 (GetObjectPropValue)`，自动降级查询 64 位属性 `0xDC04 (ObjectSize)` 获取真实文件大小
 
-### 改造点 5：SonyCameraClient
-`downloadPhotoToStream()` 调用 `getObjectToStream()`。
+### 改造点 5：高层 API 与安全衔接
+- `PtpTransport.Session` 扩展 `executeTransaction(Request, DataLoadListener, OutputStream)`
+- `PtpSession.getObjectToStream()` 与 `SonyCameraClient.downloadPhotoToStream()` 对接 `MediaSaver` 流式落盘
 
-> 经过这次改造，内存占用与大文件大小解耦，2GB+ 视频也可以稳定下载。
+> 经过这次改造，下载任意大视频的常驻内存稳定在 ~64 KB，2 GB+ / >4 GB 多包视频均可稳定落盘。
 
 ---
 
@@ -143,15 +144,15 @@ void getObjectToStream(ObjectHandle handle, OutputStream stream, DataLoadListene
 国产 ROM 会阻止 Socket 级别的 `bindToNetwork()`，报 `EPERM`。
 **解决**：使用进程级绑定 `connectivityManager.bindProcessToNetwork(network)`。
 
-### 5.2 ZV-E10 的 GetPartialObject 不支持
+### 5.2 ZV-E10 的 GetPartialObject 不可用
 标准 PTP 有 `GetPartialObject (0x101b)` 用于分块下载。
-ZV-E10 实际行为：offset=0 的请求能成功，offset>0 立刻返回 `0x2009 InvalidObjectHandle`。
-**结论**：索尼这台相机的 GetPartialObject 实现不完整，不能用。
-**解决**：改走真正的流式 `GetObject`。
+ZV-E10 v2.02 实测：对 JPG / ARW 等对象句柄请求 `GetPartialObject`，即使 `offset=0` 也会直接返回 `0x2009 InvalidObjectHandle`。
+**结论**：索尼该固件未对“发送到智能手机”开放可用 `GetPartialObject`，项目中已彻底移除废弃的 `GetPartialObject` 探测代码。
+**解决**：下载全部走真正的 64 KB Socket 流式 `GetObject`（注意：断线后无法断点续传，只能从 0 重传）。
 
-### 5.3 缩略图
-视频文件通常没有缩略图，`getThumb()` 会抛异常。
-**处理**：thumbnail 加载加 try-catch，失败时显示占位图标，不能影响主流程。
+### 5.3 缩略图与竖拍朝向
+- 索尼标准 `GetThumb (0x100A)` 返回剥离了 EXIF 的 `160x120` 横向原片缩略图；当设备支持 MTP `0x9803 (GetObjectPropValue)` 时，优先查询索尼扩展属性 `0xD8B1 (SONY_THUMBNAIL_DATA)`，解包 `AUINT8` 即可直接拿到已旋转为正确竖拍方向的缩略图，失败或不支持时再回退 `GetThumb (0x100A)`。
+- 视频文件通常没有缩略图，`getThumb()` 会返回异常或空数据，需加 try-catch 并显示占位图标。
 
 ### 5.4 格式码
 相机返回的格式码不完全遵循标准：
@@ -163,6 +164,9 @@ ZV-E10 实际行为：offset=0 的请求能成功，offset>0 立刻返回 `0x200
 
 ### 5.5 MediaStore 清理
 Android 10+ 写入 MediaStore 时设置 `IS_PENDING=1`，失败后必须删除或标记为失败，否则会留下只有几百字节的损坏文件。
+
+### 5.6 系统已保存 Wi-Fi 与 `WifiNetworkSpecifier` 冲突
+实机踩坑验证：若用户此前曾在手机**系统 Wi-Fi 设置**中手动连接并“保存/记住”过相机的 `DIRECT-...` 热点，Android 系统内置的自动重连/屏蔽评分状态会干扰 App 内 `WifiNetworkSpecifier` 自动静默直连。请在系统 Wi-Fi 中“忘记该网络”，只通过 App 内扫码保存并用 `WifiNetworkSpecifier` 连接即可每次稳定自动直连。
 
 ---
 

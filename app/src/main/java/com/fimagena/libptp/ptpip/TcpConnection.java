@@ -34,6 +34,7 @@ public class TcpConnection {
     private InputStream mIn;
     private long mLastActivityTimestamp;
     private boolean mIsClosed = false;
+    private volatile PtpIpPacket.StreamTarget mStreamTarget = null;
 
     private final static Logger LOG = Logger.getLogger(Logger.GLOBAL_LOGGER_NAME);
 
@@ -47,8 +48,9 @@ public class TcpConnection {
     private class TcpListener extends Thread {
 
         private PtpIpPacket.ReadingListener mReadingListener = new PtpIpPacket.ReadingListener() {
-            @Override public void onLoaded(PtpIpPacket packet, int loadedBytes) {
-                putBlocking(new PtpIpPacket.LoadStatus(packet, loadedBytes));
+            @Override public void onLoaded(PtpIpPacket packet, long loadedBytes) {
+                mLastActivityTimestamp = System.currentTimeMillis();
+                mPacketOutQueue.offer(new PtpIpPacket.LoadStatus(packet, loadedBytes));
             }
         };
 
@@ -56,7 +58,7 @@ public class TcpConnection {
             PtpIpPacket packet;
             while (true) {
                 try {
-                    packet = PtpIpPacket.readPacket(mIn, mReadingListener);
+                    packet = PtpIpPacket.readPacket(mIn, mReadingListener, mStreamTarget);
                     packet.setSourceConnection(TcpConnection.this);
                     mLastActivityTimestamp = System.currentTimeMillis();
                     LOG.info("PTPIP: Packet in  <== " + packet.toString());
@@ -111,9 +113,21 @@ public class TcpConnection {
         mLastActivityTimestamp = System.currentTimeMillis();
     }
 
+    public void setStreamTarget(long transactionId, OutputStream out) {
+        mStreamTarget = out != null ? new PtpIpPacket.StreamTarget(transactionId, out) : null;
+    }
+
+    public void clearStreamTarget(long transactionId) {
+        PtpIpPacket.StreamTarget cur = mStreamTarget;
+        if (cur != null && cur.mTransactionId == transactionId) {
+            mStreamTarget = null;
+        }
+    }
+
     public void close() {
         LOG.info("PTPIP: Closing TCP connection");
         mIsClosed = true;
+        mStreamTarget = null;
         try { if (mIn != null) mIn.close(); } catch (Exception e) {}
         try { if (mOut != null) mOut.close(); } catch (Exception e) {}
         try { if (mSocket != null) mSocket.close(); } catch (Exception e) {}

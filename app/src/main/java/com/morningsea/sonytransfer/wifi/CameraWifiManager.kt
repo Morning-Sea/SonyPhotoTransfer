@@ -222,38 +222,33 @@ class CameraWifiManager(private val appContext: Context) {
             return connectLegacyWifi(camera, timeoutMs)
         }
 
-        val candidateBssid = liveScannedBssid?.takeIf { SavedCamera.isValidBssid(it) }
-            ?: camera.preferredBssid
-
-        if (candidateBssid != null) {
-            Log.i(TAG, "Requesting WifiNetworkSpecifier with exact SSID=${camera.ssid} + BSSID=$candidateBssid")
-            val bssidAttempt = connectWithNetworkSpecifier(
-                camera = camera,
-                bssid = candidateBssid,
-                timeoutMs = minOf(timeoutMs, 16_000L),
-                onNetworkLost = onNetworkLost
-            )
-            if (bssidAttempt.isSuccess) return bssidAttempt
-
-            // Only fall back to SSID-only when the failure wasn't an explicit cancellation or timeout
-            // after user saw the dialog — specifically helpful if QR `M:` differs from GO BSSID!
-            if (liveScannedBssid == null && camera.learnedBssid == null) {
-                Log.w(TAG, "QR MAC BSSID attempt failed for ${camera.ssid}, retrying with SSID-only")
-                return connectWithNetworkSpecifier(
-                    camera = camera,
-                    bssid = null,
-                    timeoutMs = timeoutMs,
-                    onNetworkLost = onNetworkLost
-                )
-            }
-            return bssidAttempt
+        // Only constrain by BSSID AFTER the user has approved this camera's WifiNetworkSpecifier
+        // once; on OEM ROMs (like ColorOS 12), passing setBssid() on an unapproved specifier
+        // causes the system chooser to display "No available networks".
+        val silentBssid = if (camera.specifierApproved) {
+            liveScannedBssid?.takeIf { SavedCamera.isValidBssid(it) }
+                ?: camera.learnedBssid?.takeIf { SavedCamera.isValidBssid(it) }
+        } else {
+            null
         }
 
-        Log.i(TAG, "Requesting WifiNetworkSpecifier with SSID=${camera.ssid} (initial connect)")
+        if (silentBssid != null) {
+            Log.i(TAG, "Trying silent WifiNetworkSpecifier with approved SSID=${camera.ssid} + BSSID=$silentBssid")
+            val silentAttempt = connectWithNetworkSpecifier(
+                camera = camera,
+                bssid = silentBssid,
+                timeoutMs = 10_000L,
+                onNetworkLost = onNetworkLost
+            )
+            if (silentAttempt.isSuccess) return silentAttempt
+            Log.w(TAG, "Approved BSSID connect failed, falling back to SSID-only specifier")
+        }
+
+        Log.i(TAG, "Requesting WifiNetworkSpecifier with SSID=${camera.ssid} (no BSSID filter)")
         return connectWithNetworkSpecifier(
             camera = camera,
             bssid = null,
-            timeoutMs = timeoutMs,
+            timeoutMs = maxOf(timeoutMs, 45_000L),
             onNetworkLost = onNetworkLost
         )
     }

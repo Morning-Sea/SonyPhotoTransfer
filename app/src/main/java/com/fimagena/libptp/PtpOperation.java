@@ -64,8 +64,9 @@ public class PtpOperation {
     public final static int OPSCODE_CopyObject              = 0x101a; static {OPSCODE_DESCRIPTIONS.put(OPSCODE_CopyObject            , "CopyObject"          );}
     public final static int OPSCODE_GetPartialObject        = 0x101b; static {OPSCODE_DESCRIPTIONS.put(OPSCODE_GetPartialObject      , "GetPartialObject"    );}
     public final static int OPSCODE_InitiateOpenCapture     = 0x101c; static {OPSCODE_DESCRIPTIONS.put(OPSCODE_InitiateOpenCapture   , "InitiateOpenCapture" );}
+    public final static int OPSCODE_MTP_GetObjectPropValue  = 0x9803; static {OPSCODE_DESCRIPTIONS.put(OPSCODE_MTP_GetObjectPropValue, "GetObjectPropValue"  );}
 
-    public final static Map<Integer, String> RSPCODE_DESCRIPTIONS = new HashMap<>(33);
+    public final static Map<Integer, String> RSPCODE_DESCRIPTIONS = new HashMap<>(37);
     
     public static final int RSPCODE_Undefined               = 0x2000; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_Undefined                 , "Undefined"               );}
     public static final int RSPCODE_OK                      = 0x2001; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_OK                        , "OK"                      );}
@@ -100,6 +101,10 @@ public class PtpOperation {
     public static final int RSPCODE_SessionAlreadyOpen      = 0x201E; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_SessionAlreadyOpen        , "SessionAlreadyOpen"      );}
     public static final int RSPCODE_TransactionCancelled    = 0x201F; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_TransactionCancelled      , "TransactionCancelled"    );}
     public static final int RSPCODE_SpecificationOfDestinationUnsupported = 0x2020; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_SpecificationOfDestinationUnsupported, "");}
+    public static final int RSPCODE_MTP_InvalidObjectPropCode   = 0xA801; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_MTP_InvalidObjectPropCode  , "InvalidObjectPropCode"  );}
+    public static final int RSPCODE_MTP_InvalidObjectPropFormat = 0xA802; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_MTP_InvalidObjectPropFormat, "InvalidObjectPropFormat");}
+    public static final int RSPCODE_MTP_InvalidObjectPropValue  = 0xA803; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_MTP_InvalidObjectPropValue , "InvalidObjectPropValue" );}
+    public static final int RSPCODE_MTP_ObjectPropNotSupported  = 0xA80A; static {RSPCODE_DESCRIPTIONS.put(RSPCODE_MTP_ObjectPropNotSupported , "ObjectPropNotSupported" );}
 
     // ---------------------------------------------------------------------------------------------
     // Operation type definitions
@@ -116,8 +121,8 @@ public class PtpOperation {
             new PtpOperation(OPSCODE_GetObject       , 1, 1, 0, DataFlow.DATA_IN, PtpDataType.Object.class            , new int[] {RSPCODE_OK, RSPCODE_OperationNotSupported, RSPCODE_SessionNotOpen, RSPCODE_InvalidTransactionID, RSPCODE_InvalidObjectHandle, RSPCODE_InvalidParameter, RSPCODE_StoreNotAvailable, RSPCODE_ParameterNotSupported, RSPCODE_IncompleteTransfer}),
             new PtpOperation(OPSCODE_GetThumb        , 1, 1, 0, DataFlow.DATA_IN, PtpDataType.Object.class            , new int[] {RSPCODE_OK, RSPCODE_OperationNotSupported, RSPCODE_SessionNotOpen, RSPCODE_InvalidTransactionID, RSPCODE_InvalidObjectHandle, RSPCODE_NoThumbnailPresent, RSPCODE_InvalidObjectFormatCode, RSPCODE_StoreNotAvailable, RSPCODE_ParameterNotSupported}),
             new PtpOperation(OPSCODE_InitiateCapture , 2, 2, 0                                                        , new int[] {RSPCODE_OK, RSPCODE_OperationNotSupported, RSPCODE_SessionNotOpen, RSPCODE_InvalidTransactionID, RSPCODE_InvalidStorageID, RSPCODE_StoreFull, RSPCODE_InvalidObjectFormatCode, RSPCODE_InvalidParameter, RSPCODE_StoreNotAvailable, RSPCODE_InvalidCodeFormat, RSPCODE_DeviceBusy, RSPCODE_ParameterNotSupported}),
-            // Added: GetPartialObject for chunked download (avoids OOM on large videos)
-            new PtpOperation(OPSCODE_GetPartialObject, 3, 3, 0, DataFlow.DATA_IN, PtpDataType.Object.class, new int[] {RSPCODE_OK, RSPCODE_OperationNotSupported, RSPCODE_SessionNotOpen, RSPCODE_InvalidTransactionID, RSPCODE_InvalidObjectHandle, RSPCODE_InvalidParameter, RSPCODE_StoreNotAvailable, RSPCODE_ParameterNotSupported, RSPCODE_IncompleteTransfer})
+            // Added: MTP GetObjectPropValue (0x9803) for properties such as rotated thumbnail (0xD8B1) and 64-bit ObjectSize (0xDC04)
+            new PtpOperation(OPSCODE_MTP_GetObjectPropValue, 2, 2, 0, DataFlow.DATA_IN, PtpDataType.Object.class, new int[] {RSPCODE_OK, RSPCODE_GeneralError, RSPCODE_OperationNotSupported, RSPCODE_SessionNotOpen, RSPCODE_InvalidTransactionID, RSPCODE_InvalidObjectHandle, RSPCODE_NoThumbnailPresent, RSPCODE_InvalidParameter, RSPCODE_StoreNotAvailable, RSPCODE_ParameterNotSupported, RSPCODE_MTP_InvalidObjectPropCode, RSPCODE_MTP_InvalidObjectPropFormat, RSPCODE_MTP_InvalidObjectPropValue, RSPCODE_MTP_ObjectPropNotSupported})
     };
 
     // ---------------------------------------------------------------------------------------------
@@ -179,7 +184,10 @@ public class PtpOperation {
             if ((mDataFlow != DataFlow.DATA_IN) && (mDataBuffer != null))
                 throw new PtpExceptions.PtpProtocolViolation("Received data, didn't expect any!");
             if (mDataFlow == DataFlow.DATA_IN) {
-                if (mDataBuffer == null) throw new PtpExceptions.PtpProtocolViolation("Expected data but didn't receive any!");
+                if (mDataBuffer == null) {
+                    if (!isSuccess()) return;
+                    throw new PtpExceptions.PtpProtocolViolation("Expected data but didn't receive any!");
+                }
                 try {mData = (PtpDataType) mDataType.newInstance();}
                 catch (Exception e) {throw new PtpExceptions.PtpProtocolViolation("Error instantiating result data class!", e);}
                 try {mData.read(mDataBuffer); mDataBuffer = null;}

@@ -75,6 +75,31 @@ class DownloadHistoryStore(private val storageFile: File) {
         }
     }
 
+    fun removeByFiles(
+        deleted: List<Pair<String, Long>>,
+        deletedUris: Set<String> = emptySet()
+    ) {
+        if (deleted.isEmpty() && deletedUris.isEmpty()) return
+        val targets = deleted.map { (name, size) -> name.lowercase() to size }
+        synchronized(lock) {
+            var changed = false
+            val iter = recordsByFingerprint.entries.iterator()
+            while (iter.hasNext()) {
+                val rec = iter.next().value
+                val uriMatched = rec.savedUri.isNotBlank() && rec.savedUri in deletedUris
+                val fileMatched = targets.any { (nameLower, fileSize) ->
+                    rec.filename.lowercase() == nameLower &&
+                        (fileSize <= 0L || rec.fileSize <= 0L || rec.fileSize == fileSize)
+                }
+                if (uriMatched || fileMatched) {
+                    iter.remove()
+                    changed = true
+                }
+            }
+            if (changed) saveToDisk()
+        }
+    }
+
     /**
      * Resolves which camera [items] are already downloaded on the phone.
      *

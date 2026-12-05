@@ -14,3 +14,8 @@ local.properties
 *.jks
 *.keystore
 keystore.properties
+.kotlin/
+dist/
+*.p12
+*.pem
+*.key
