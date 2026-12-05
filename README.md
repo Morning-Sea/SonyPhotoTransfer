@@ -1,5 +1,7 @@
 # 📷 SonyTransfer
 
+**English** | [简体中文](README_zh.md)
+
 **Lightweight, Material You Android app to transfer photos & videos from Sony cameras via Wi-Fi (PTP/IP).**
 
 Built as a reliable replacement for Sony's Imaging Edge Mobile (IEM), which suffers from severe background crash bugs on modern Android / ColorOS / HyperOS devices.
@@ -21,15 +23,18 @@ Built as a reliable replacement for Sony's Imaging Edge Mobile (IEM), which suff
 
 ## 📱 Supported Cameras
 
-Any Sony camera supporting **"Send to Smartphone"** over **PTP/IP (ISO 15740, port 15740)**:
+Any Sony camera whose **"Send to Smartphone"** mode exposes **PTP/IP (ISO 15740, TCP port 15740)**:
 
-- **ZV-E10** (original, firmware v2.02) — primary target & test platform
-- ZV-1, ZV-1F
-- α6000 / α6100 / α6300 / α6400 / α6500 / α6600
-- α7 / α7R / α7S / α9 series (with Send to Smartphone over Wi-Fi)
-- RX100 / RX10 series
+- **Verified on real hardware:**
+  - **ZV-E10** (original, firmware v2.02) — primary development & test camera
+- **Expected compatible (PTP/IP port `15740`, community feedback welcome):**
+  - Imaging Edge Mobile-era cameras using PTP/IP: ZV-1, α6100 / α6400 / α6600, α7C, α7 III (updated firmware) / α7R IV / α7S III, α9 II, RX100 VII
+- **Not supported:**
+  - Older Sony cameras using only legacy HTTP/UPnP APIs (ports `10000` / `64321`) without PTP/IP port `15740` (e.g. α6000, α6300, α7 / α7 II, early RX100 models)
 
-> **Note:** ZV-E10 II and newer cameras using Creators' App may not need this tool.
+> **Tips:**
+> - **Auto-connect tip:** If you previously connected and saved the camera's `DIRECT-...` Wi-Fi manually in Android system WLAN settings, **forget that network** in system settings first and add it via QR scan inside SonyTransfer for reliable silent auto-connect.
+> - **Newer models:** ZV-E10 II and newer cameras supported by Sony Creators' App generally do not need this tool.
 
 ## 🏗️ Clean Reference Architecture
 
